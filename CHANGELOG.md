@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to `Glacier.Serve` are documented here.
+
+## v1.9.0
+
+- **Transport & Security Hardening (`GlacierServeBuilder` / `GlacierServeApp`):** Added `.UseTls(X509Certificate2)` with `SslStream` TLS termination and private-key validation, `.UseBearerAuth(token, exemptPaths...)` with constant-time `FixedTimeEquals`, `.WithMaxConcurrentConnections(max)` returning `503 Service Unavailable` with socket drain, and `.WithHeaderTimeout(timeout)` closing slow clients with `408 Request Timeout`.
+- **HTTP/1.1 Chunked SSE Streaming:** Added `WriteChunkAsync`, `CompleteChunkedAsync`, and `WriteSseEventAsync` on `HttpResponse` with backpressure checks and the `Glacier.Serve/1.9.0` server header.
+
+## v1.4.0
+
+- **Autonomous Sleep Daemon (`AutonomousSleepDaemon` & `SleepMemoryService`):** Added request-quiescence monitoring and offline wake/sleep consolidation using pre-allocated MoE expansion banks, dream filtering, and GKD updates.
+- Aligned dependency versions with `Glacier.Inference` `v1.10.1` and `Glacier.Tune` `v1.7.0`.
+
+## v1.2.0
+
+- **VRAM-Resident CUDA PagedAttention (`CudaPagedTransformerRunner`):** Added FP16 GPU block-pool execution alongside CPU SIMD `PagedTransformerRunner` fallback.
+- **Chunked Batched Prefill:** Interleaves `PrefillChunkSize = 128` prompt chunks with active decode steps.
+- **OpenAI & Ollama Wire Coverage:** Added `POST /v1/completions`, `snake_case` OpenAI options, terminal SSE `finish_reason` chunks, Ollama options and `stream: false`, stop-sequence holdback truncation, and stateful UTF-8 incremental token decoding.
+- **UTF-8 Radix Router & Arrow IPC:** Added parameterized radix routing with query-string isolation and lossless `DataFrame` Arrow IPC streaming.
+
+## v1.1.2
+
+- Replaced per-connection ingress buffers in `GlacierServeApp.ProcessConnectionAsync` with `stackalloc byte[512]` and `ArrayPool<byte>.Shared` fallback.
+- Added accept-loop backoff diagnostics and ambient `GlacierDiagnostics` / `IGlacierLogger`.
+
+## v1.1.1
+
+- Added unified continuous batching dispatch, Native AOT `ServeJsonContext` DTO serialization, and `ReadOnlySequence` request body parsing.
