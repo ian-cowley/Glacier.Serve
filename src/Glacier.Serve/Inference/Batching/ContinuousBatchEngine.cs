@@ -1786,8 +1786,9 @@ public sealed class ContinuousBatchEngine : IDisposable
             var seq = batch[i];
             if (seq.CancellationToken.IsCancellationRequested)
             {
-                CancelAndRecycleSequence(seq);
                 batch.RemoveAt(i);
+                Volatile.Write(ref _activeSequenceCount, _prefillingBatch.Count + _activeBatch.Count);
+                CancelAndRecycleSequence(seq);
             }
         }
     }
