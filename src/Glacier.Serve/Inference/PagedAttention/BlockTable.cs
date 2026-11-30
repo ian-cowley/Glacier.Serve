@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -13,16 +14,24 @@ namespace Glacier.Serve.Inference.PagedAttention;
 public sealed class BlockTable
 {
     private readonly PagedBlockPool _pool;
+    private readonly int _blockSize;
+    private readonly bool _isPow2BlockSize;
+    private readonly int _blockSizeShift;
+    private readonly int _blockSizeMask;
     private readonly List<int> _physicalBlockIds = new(16);
 
     public int TokenCount { get; private set; }
-    public int BlockSize => _pool.BlockSize;
+    public int BlockSize => _blockSize;
     public int BlockCount => _physicalBlockIds.Count;
     public IReadOnlyList<int> PhysicalBlockIds => _physicalBlockIds;
 
     public BlockTable(PagedBlockPool pool)
     {
         _pool = pool ?? throw new ArgumentNullException(nameof(pool));
+        _blockSize = pool.BlockSize;
+        _isPow2BlockSize = BitOperations.IsPow2((uint)_blockSize);
+        _blockSizeShift = BitOperations.TrailingZeroCount((uint)_blockSize);
+        _blockSizeMask = _blockSize - 1;
     }
 
     /// <summary>
@@ -45,7 +54,8 @@ public sealed class BlockTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool AppendToken(out int physicalBlockId, out int offsetInBlock)
     {
-        if (TokenCount % BlockSize == 0)
+        int offset = _isPow2BlockSize ? (TokenCount & _blockSizeMask) : (TokenCount % _blockSize);
+        if (offset == 0)
         {
             if (!_pool.TryAllocateBlock(out int newBlockId))
             {
@@ -61,8 +71,7 @@ public sealed class BlockTable
             if (_pool.GetRefCount(lastBlockId) > 1)
             {
                 // COW: Fork shared partial block
-                int tokensInBlock = TokenCount % BlockSize;
-                if (!_pool.TryForkBlock(lastBlockId, tokensInBlock, out int forkedBlockId))
+                if (!_pool.TryForkBlock(lastBlockId, offset, out int forkedBlockId))
                 {
                     physicalBlockId = -1;
                     offsetInBlock = -1;
@@ -74,7 +83,7 @@ public sealed class BlockTable
         }
 
         physicalBlockId = _physicalBlockIds[^1];
-        offsetInBlock = TokenCount % BlockSize;
+        offsetInBlock = offset;
         TokenCount++;
         return true;
     }
@@ -85,9 +94,16 @@ public sealed class BlockTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void GetTokenLocation(int tokenIndex, out int physicalBlockId, out int offsetInBlock)
     {
-        int blockIndex = tokenIndex / BlockSize;
-        physicalBlockId = _physicalBlockIds[blockIndex];
-        offsetInBlock = tokenIndex % BlockSize;
+        if (_isPow2BlockSize)
+        {
+            physicalBlockId = _physicalBlockIds[tokenIndex >> _blockSizeShift];
+            offsetInBlock = tokenIndex & _blockSizeMask;
+        }
+        else
+        {
+            physicalBlockId = _physicalBlockIds[tokenIndex / _blockSize];
+            offsetInBlock = tokenIndex % _blockSize;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -114,7 +130,7 @@ public sealed class BlockTable
         if (newTokenCount == TokenCount)
             return;
 
-        int neededBlocks = newTokenCount == 0 ? 0 : (newTokenCount + BlockSize - 1) / BlockSize;
+        int neededBlocks = newTokenCount == 0 ? 0 : (newTokenCount + _blockSize - 1) / _blockSize;
         for (int i = _physicalBlockIds.Count - 1; i >= neededBlocks; i--)
         {
             _pool.ReleaseBlock(_physicalBlockIds[i]);

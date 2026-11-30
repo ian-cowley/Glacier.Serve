@@ -207,16 +207,40 @@ public sealed unsafe class PagedBlockPool : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void EnsureHostAccess(bool requireFp32)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (!_allocateHostBuffers)
+            throw new InvalidOperationException("Host KV buffers were omitted because KV pages reside exclusively in GPU VRAM.");
+        if (requireFp32 && _precision != KvCachePrecision.Fp32)
+            throw new InvalidOperationException("Direct float* pointer access requires KvCachePrecision.Fp32. Use GetKeySlotPtr or ReadKey for quantized KV pools.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal byte* GetKeyBlockBasePtrUnchecked(int physicalBlockId, int layer, int headKv)
+    {
+        long offset = (long)physicalBlockId * _blockByteStrideK +
+                      (long)layer * _layerByteStrideK +
+                      (long)headKv * _headByteStrideK;
+        return _kBuffer + offset;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal byte* GetValueBlockBasePtrUnchecked(int physicalBlockId, int layer, int headKv)
+    {
+        long offset = (long)physicalBlockId * _blockByteStrideV +
+                      (long)layer * _layerByteStrideV +
+                      (long)headKv * _headByteStrideV;
+        return _vBuffer + offset;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte* GetKeySlotPtr(int physicalBlockId, int layer, int headKv, int offsetInBlock)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!_allocateHostBuffers)
             throw new InvalidOperationException("Host KV buffers were omitted because KV pages reside exclusively in GPU VRAM.");
-        long offset = (long)physicalBlockId * _blockByteStrideK +
-                      (long)layer * _layerByteStrideK +
-                      (long)headKv * _headByteStrideK +
-                      (long)offsetInBlock * _slotBytesK;
-        return _kBuffer + offset;
+        return GetKeyBlockBasePtrUnchecked(physicalBlockId, layer, headKv) + (long)offsetInBlock * _slotBytesK;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -225,33 +249,21 @@ public sealed unsafe class PagedBlockPool : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!_allocateHostBuffers)
             throw new InvalidOperationException("Host KV buffers were omitted because KV pages reside exclusively in GPU VRAM.");
-        long offset = (long)physicalBlockId * _blockByteStrideV +
-                      (long)layer * _layerByteStrideV +
-                      (long)headKv * _headByteStrideV +
-                      (long)offsetInBlock * _slotBytesV;
-        return _vBuffer + offset;
+        return GetValueBlockBasePtrUnchecked(physicalBlockId, layer, headKv) + (long)offsetInBlock * _slotBytesV;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float* GetKeyPtr(int physicalBlockId, int layer, int headKv, int offsetInBlock)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (!_allocateHostBuffers)
-            throw new InvalidOperationException("Host KV buffers were omitted because KV pages reside exclusively in GPU VRAM.");
-        if (_precision != KvCachePrecision.Fp32)
-            throw new InvalidOperationException("Direct float* pointer access requires KvCachePrecision.Fp32. Use GetKeySlotPtr or ReadKey for quantized KV pools.");
-        return (float*)GetKeySlotPtr(physicalBlockId, layer, headKv, offsetInBlock);
+        EnsureHostAccess(requireFp32: true);
+        return (float*)(GetKeyBlockBasePtrUnchecked(physicalBlockId, layer, headKv) + (long)offsetInBlock * _slotBytesK);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float* GetValuePtr(int physicalBlockId, int layer, int headKv, int offsetInBlock)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (!_allocateHostBuffers)
-            throw new InvalidOperationException("Host KV buffers were omitted because KV pages reside exclusively in GPU VRAM.");
-        if (_precision != KvCachePrecision.Fp32)
-            throw new InvalidOperationException("Direct float* pointer access requires KvCachePrecision.Fp32. Use GetValueSlotPtr or ReadValue for quantized KV pools.");
-        return (float*)GetValueSlotPtr(physicalBlockId, layer, headKv, offsetInBlock);
+        EnsureHostAccess(requireFp32: true);
+        return (float*)(GetValueBlockBasePtrUnchecked(physicalBlockId, layer, headKv) + (long)offsetInBlock * _slotBytesV);
     }
 
     /// <summary>
@@ -261,17 +273,17 @@ public sealed unsafe class PagedBlockPool : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Store(int physicalBlockId, int layer, int offsetInBlock, float* kSrc, float* vSrc)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (!_allocateHostBuffers)
-            throw new InvalidOperationException("Host KV buffers were omitted because KV pages reside exclusively in GPU VRAM.");
+        EnsureHostAccess(requireFp32: false);
+        long slotOffK = (long)offsetInBlock * _slotBytesK;
+        long slotOffV = (long)offsetInBlock * _slotBytesV;
 
         switch (_precision)
         {
             case KvCachePrecision.Fp32:
                 for (int h = 0; h < _headsKv; h++)
                 {
-                    byte* kDst = GetKeySlotPtr(physicalBlockId, layer, h, offsetInBlock);
-                    byte* vDst = GetValueSlotPtr(physicalBlockId, layer, h, offsetInBlock);
+                    byte* kDst = GetKeyBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffK;
+                    byte* vDst = GetValueBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffV;
                     Buffer.MemoryCopy(kSrc + h * _headDim, kDst, _slotBytesK, _slotBytesK);
                     Buffer.MemoryCopy(vSrc + h * _vHeadDim, vDst, _slotBytesV, _slotBytesV);
                 }
@@ -280,8 +292,8 @@ public sealed unsafe class PagedBlockPool : IDisposable
             case KvCachePrecision.Fp16:
                 for (int h = 0; h < _headsKv; h++)
                 {
-                    Half* kDst = (Half*)GetKeySlotPtr(physicalBlockId, layer, h, offsetInBlock);
-                    Half* vDst = (Half*)GetValueSlotPtr(physicalBlockId, layer, h, offsetInBlock);
+                    Half* kDst = (Half*)(GetKeyBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffK);
+                    Half* vDst = (Half*)(GetValueBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffV);
                     QuantKernels.QuantizeF16(kSrc + h * _headDim, kDst, _headDim);
                     QuantKernels.QuantizeF16(vSrc + h * _vHeadDim, vDst, _vHeadDim);
                 }
@@ -290,8 +302,8 @@ public sealed unsafe class PagedBlockPool : IDisposable
             case KvCachePrecision.Fp8:
                 for (int h = 0; h < _headsKv; h++)
                 {
-                    byte* kDst = GetKeySlotPtr(physicalBlockId, layer, h, offsetInBlock);
-                    byte* vDst = GetValueSlotPtr(physicalBlockId, layer, h, offsetInBlock);
+                    byte* kDst = GetKeyBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffK;
+                    byte* vDst = GetValueBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffV;
                     QuantKernels.QuantizeFp8E4M3(kSrc + h * _headDim, kDst, _headDim);
                     QuantKernels.QuantizeFp8E4M3(vSrc + h * _vHeadDim, vDst, _vHeadDim);
                 }
@@ -300,8 +312,8 @@ public sealed unsafe class PagedBlockPool : IDisposable
             case KvCachePrecision.Q8_0:
                 for (int h = 0; h < _headsKv; h++)
                 {
-                    BlockQ8_0* kDst = (BlockQ8_0*)GetKeySlotPtr(physicalBlockId, layer, h, offsetInBlock);
-                    BlockQ8_0* vDst = (BlockQ8_0*)GetValueSlotPtr(physicalBlockId, layer, h, offsetInBlock);
+                    BlockQ8_0* kDst = (BlockQ8_0*)(GetKeyBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffK);
+                    BlockQ8_0* vDst = (BlockQ8_0*)(GetValueBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffV);
                     QuantKernels.QuantizeQ8_0(kSrc + h * _headDim, kDst, _headDim);
                     QuantKernels.QuantizeQ8_0(vSrc + h * _vHeadDim, vDst, _vHeadDim);
                 }
@@ -310,8 +322,8 @@ public sealed unsafe class PagedBlockPool : IDisposable
             case KvCachePrecision.Q4_0:
                 for (int h = 0; h < _headsKv; h++)
                 {
-                    BlockQ4_0* kDst = (BlockQ4_0*)GetKeySlotPtr(physicalBlockId, layer, h, offsetInBlock);
-                    BlockQ4_0* vDst = (BlockQ4_0*)GetValueSlotPtr(physicalBlockId, layer, h, offsetInBlock);
+                    BlockQ4_0* kDst = (BlockQ4_0*)(GetKeyBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffK);
+                    BlockQ4_0* vDst = (BlockQ4_0*)(GetValueBlockBasePtrUnchecked(physicalBlockId, layer, h) + slotOffV);
                     QuantKernels.QuantizeQ4_0(kSrc + h * _headDim, kDst, _headDim);
                     QuantKernels.QuantizeQ4_0(vSrc + h * _vHeadDim, vDst, _vHeadDim);
                 }
@@ -742,9 +754,7 @@ public sealed unsafe class PagedBlockPool : IDisposable
     /// </summary>
     public void CopyBlockData(int srcBlockId, int dstBlockId, int validTokens)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (!_allocateHostBuffers)
-            throw new InvalidOperationException("Host KV buffers were omitted.");
+        EnsureHostAccess(requireFp32: false);
         if (validTokens <= 0) return;
         int count = Math.Min(validTokens, _blockSize);
         long copyBytesK = (long)count * _slotBytesK;
@@ -754,12 +764,12 @@ public sealed unsafe class PagedBlockPool : IDisposable
         {
             for (int h = 0; h < _headsKv; h++)
             {
-                byte* srcK = GetKeySlotPtr(srcBlockId, l, h, 0);
-                byte* dstK = GetKeySlotPtr(dstBlockId, l, h, 0);
+                byte* srcK = GetKeyBlockBasePtrUnchecked(srcBlockId, l, h);
+                byte* dstK = GetKeyBlockBasePtrUnchecked(dstBlockId, l, h);
                 Buffer.MemoryCopy(srcK, dstK, copyBytesK, copyBytesK);
 
-                byte* srcV = GetValueSlotPtr(srcBlockId, l, h, 0);
-                byte* dstV = GetValueSlotPtr(dstBlockId, l, h, 0);
+                byte* srcV = GetValueBlockBasePtrUnchecked(srcBlockId, l, h);
+                byte* dstV = GetValueBlockBasePtrUnchecked(dstBlockId, l, h);
                 Buffer.MemoryCopy(srcV, dstV, copyBytesV, copyBytesV);
             }
         }

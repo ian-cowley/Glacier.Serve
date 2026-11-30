@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, master]
     tags: ['v*']
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   workflow_dispatch:
 
 concurrency:
@@ -19,24 +22,26 @@ jobs:
       id-token: write
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-
-      - name: Configure runner swap
-        run: |
-          sudo fallocate -l 8G /mnt/swapfile_extra || sudo dd if=/dev/zero of=/mnt/swapfile_extra bs=1M count=8192
-          sudo chmod 600 /mnt/swapfile_extra
-          sudo mkswap /mnt/swapfile_extra
-          sudo swapon /mnt/swapfile_extra
+          fetch-depth: 1
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
 
       - name: Setup NuGet sources
         run: |
@@ -48,10 +53,10 @@ jobs:
           wait_for_restore() {
             local timeout=1200 elapsed=0
             echo "Waiting for upstream Glacier packages (Glacier.Inference, Glacier.Tune, etc.) to resolve via configured feeds..."
-            until dotnet restore src/Glacier.Serve/Glacier.Serve.csproj --no-cache > /dev/null 2>&1; do
+            until dotnet restore tests/Glacier.Serve.Tests/Glacier.Serve.Tests.csproj -p:UseLocalProjectReferences=false > /dev/null 2>&1; do
               if [ $elapsed -ge $timeout ]; then
                 echo "TIMEOUT waiting for upstream packages to restore. Diagnostics:"
-                dotnet restore src/Glacier.Serve/Glacier.Serve.csproj
+                dotnet restore tests/Glacier.Serve.Tests/Glacier.Serve.Tests.csproj -p:UseLocalProjectReferences=false
                 exit 1
               fi
               echo "  Packages not yet resolvable, retrying in 30s (${elapsed}s elapsed)..."
@@ -61,17 +66,14 @@ jobs:
           }
           wait_for_restore
 
-      - name: Restore dependencies
-        run: dotnet restore
-
       - name: Build
-        run: dotnet build --configuration Release --no-restore
+        run: dotnet build tests/Glacier.Serve.Tests/Glacier.Serve.Tests.csproj --configuration Release --no-restore -p:UseLocalProjectReferences=false
 
-      - name: Run tests
-        run: dotnet test tests/Glacier.Serve.Tests/Glacier.Serve.Tests.csproj --configuration Release --no-restore --no-build --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s --logger "console;verbosity=normal"
+      - name: Run non-GPU smoke tests
+        run: dotnet test tests/Glacier.Serve.Tests/Glacier.Serve.Tests.csproj --configuration Release --no-restore --no-build -p:UseLocalProjectReferences=false --filter "Hardware!=Gpu" --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s --logger "console;verbosity=normal"
 
-      - name: Pack
-        run: dotnet pack src/Glacier.Serve/Glacier.Serve.csproj --configuration Release --no-build --output packages
+      - name: Pack Glacier.Serve
+        run: dotnet pack src/Glacier.Serve/Glacier.Serve.csproj --configuration Release --no-build -p:UseLocalProjectReferences=false --output packages
 
       - name: Publish to GitHub Packages
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')

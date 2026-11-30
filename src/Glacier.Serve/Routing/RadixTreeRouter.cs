@@ -28,6 +28,7 @@ public sealed class RadixTreeRouter : IRouter
     private sealed class RadixNode
     {
         public byte[] Prefix;
+        public byte[] StaticFirstBytes = [];
         public RadixNode[] StaticChildren = [];
         public RadixNode? ParametricChild;
         public readonly HandlerEntry?[] Handlers = new HandlerEntry?[MethodCount];
@@ -47,11 +48,15 @@ public sealed class RadixTreeRouter : IRouter
             }
             if (StaticChildren.Length > 0)
             {
+                var firstBytes = new byte[StaticChildren.Length];
                 var children = new RadixNode[StaticChildren.Length];
                 for (int i = 0; i < StaticChildren.Length; i++)
                 {
-                    children[i] = StaticChildren[i].CloneDeep();
+                    RadixNode clonedChild = StaticChildren[i].CloneDeep();
+                    children[i] = clonedChild;
+                    firstBytes[i] = clonedChild.Prefix[0];
                 }
+                copy.StaticFirstBytes = firstBytes;
                 copy.StaticChildren = children;
             }
             return copy;
@@ -60,26 +65,32 @@ public sealed class RadixTreeRouter : IRouter
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public RadixNode? FindStaticChildByFirstByte(byte firstByte)
         {
-            var children = StaticChildren;
-            for (int i = 0; i < children.Length; i++)
-            {
-                if (children[i].Prefix[0] == firstByte)
-                    return children[i];
-            }
-            return null;
+            byte[] firstBytes = StaticFirstBytes;
+            if (firstBytes.Length == 0)
+                return null;
+            if (firstBytes.Length == 1)
+                return firstBytes[0] == firstByte ? StaticChildren[0] : null;
+
+            int idx = firstBytes.AsSpan().IndexOf(firstByte);
+            return idx >= 0 ? StaticChildren[idx] : null;
         }
 
         public void AddOrReplaceStaticChild(RadixNode child)
         {
             byte first = child.Prefix[0];
-            for (int i = 0; i < StaticChildren.Length; i++)
+            for (int i = 0; i < StaticFirstBytes.Length; i++)
             {
-                if (StaticChildren[i].Prefix[0] == first)
+                if (StaticFirstBytes[i] == first)
                 {
                     StaticChildren[i] = child;
                     return;
                 }
             }
+
+            var expandedFirstBytes = new byte[StaticFirstBytes.Length + 1];
+            Array.Copy(StaticFirstBytes, expandedFirstBytes, StaticFirstBytes.Length);
+            expandedFirstBytes[^1] = first;
+            StaticFirstBytes = expandedFirstBytes;
 
             var expanded = new RadixNode[StaticChildren.Length + 1];
             Array.Copy(StaticChildren, expanded, StaticChildren.Length);
@@ -144,7 +155,7 @@ public sealed class RadixTreeRouter : IRouter
                     // Flush preceding static bytes (including the '/' right before the parameter)
                     if (cursor > staticStart)
                     {
-                        byte[] staticBytes = Encoding.UTF8.GetBytes(routeTemplate.AsSpan(staticStart, cursor - staticStart).ToString());
+                        byte[] staticBytes = Encoding.UTF8.GetBytes(routeTemplate, staticStart, cursor - staticStart);
                         current = InsertStaticPrefix(current, staticBytes);
                     }
 
@@ -181,7 +192,7 @@ public sealed class RadixTreeRouter : IRouter
 
             if (cursor > staticStart)
             {
-                byte[] trailingStatic = Encoding.UTF8.GetBytes(routeTemplate[staticStart..cursor]);
+                byte[] trailingStatic = Encoding.UTF8.GetBytes(routeTemplate, staticStart, cursor - staticStart);
                 current = InsertStaticPrefix(current, trailingStatic);
             }
 
@@ -238,6 +249,7 @@ public sealed class RadixTreeRouter : IRouter
         return a.CommonPrefixLength(b);
     }
 
+    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public bool TryMatch(HttpMethod method, ReadOnlySpan<byte> path, out RouteMatch match)
     {
@@ -248,14 +260,14 @@ public sealed class RadixTreeRouter : IRouter
 
         // Strip query string (?...) directly on the UTF-8 byte span
         int qIdx = path.IndexOf((byte)'?');
-        ReadOnlySpan<byte> cleanPath = qIdx >= 0 ? path[..qIdx] : path;
+        ReadOnlySpan<byte> cleanPath = qIdx >= 0 ? path.Slice(0, qIdx) : path;
         if (cleanPath.IsEmpty)
             return false;
 
         // Strip trailing '/' when not root "/"
         while (cleanPath.Length > 1 && cleanPath[^1] == (byte)'/')
         {
-            cleanPath = cleanPath[..^1];
+            cleanPath = cleanPath.Slice(0, cleanPath.Length - 1);
         }
 
         RouterState state = Volatile.Read(ref _state);
@@ -287,8 +299,8 @@ public sealed class RadixTreeRouter : IRouter
                 return false;
             }
 
-            ReadOnlySpan<byte> edge = child.Prefix;
-            if (!cleanPath[offset..].StartsWith(edge))
+            byte[] edge = child.Prefix;
+            if (!cleanPath.Slice(offset).StartsWith(edge))
             {
                 match = default;
                 return false;
@@ -309,6 +321,8 @@ public sealed class RadixTreeRouter : IRouter
         return false;
     }
 
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool MatchNode(
         RadixNode node,
         int methodIdx,
@@ -318,78 +332,90 @@ public sealed class RadixTreeRouter : IRouter
         int paramDepth,
         out RouteMatch match)
     {
-        if (offset == cleanPath.Length)
+        while (true)
         {
-            HandlerEntry? entry = node.Handlers[methodIdx];
-            if (entry != null)
+            if (offset == cleanPath.Length)
             {
-                if (paramDepth == 0 || entry.ParamNames.Length == 0)
+                HandlerEntry? entry = node.Handlers[methodIdx];
+                if (entry != null)
                 {
-                    match = new RouteMatch(entry.Handler, []);
-                }
-                else
-                {
-                    int count = Math.Min(paramDepth, entry.ParamNames.Length);
-                    var routeParams = new RouteParameter[count];
-                    for (int i = 0; i < count; i++)
+                    if (paramDepth == 0 || entry.ParamNames.Length == 0)
                     {
-                        var (segOffset, segLen) = captures[i];
-                        ReadOnlySpan<byte> rawSeg = cleanPath.Slice(segOffset, segLen);
-                        string val = Encoding.UTF8.GetString(rawSeg);
-                        if (rawSeg.IndexOf((byte)'%') >= 0)
-                        {
-                            try
-                            {
-                                val = Uri.UnescapeDataString(val);
-                            }
-                            catch (UriFormatException ex)
-                            {
-                                GlacierDiagnostics.LogDebug($"[Glacier.Serve] Invalid percent-encoding in route parameter '{entry.ParamNames[i]}': {ex.Message}");
-                            }
-                        }
-                        routeParams[i] = new RouteParameter(entry.ParamNames[i], val);
+                        match = new RouteMatch(entry.Handler, []);
                     }
-                    match = new RouteMatch(entry.Handler, routeParams);
+                    else
+                    {
+                        int count = Math.Min(paramDepth, entry.ParamNames.Length);
+                        var routeParams = new RouteParameter[count];
+                        for (int i = 0; i < count; i++)
+                        {
+                            var (segOffset, segLen) = captures[i];
+                            ReadOnlySpan<byte> rawSeg = cleanPath.Slice(segOffset, segLen);
+                            string val = Encoding.UTF8.GetString(rawSeg);
+                            if (rawSeg.IndexOf((byte)'%') >= 0)
+                            {
+                                try
+                                {
+                                    val = Uri.UnescapeDataString(val);
+                                }
+                                catch (UriFormatException ex)
+                                {
+                                    GlacierDiagnostics.LogDebug($"[Glacier.Serve] Invalid percent-encoding in route parameter '{entry.ParamNames[i]}': {ex.Message}");
+                                }
+                            }
+                            routeParams[i] = new RouteParameter(entry.ParamNames[i], val);
+                        }
+                        match = new RouteMatch(entry.Handler, routeParams);
+                    }
+                    return true;
                 }
-                return true;
+
+                match = default;
+                return false;
+            }
+
+            // 1. Prioritize static prefix edge match (fast iterative walk when no ParametricChild fallback is needed)
+            RadixNode? staticChild = node.FindStaticChildByFirstByte(cleanPath[offset]);
+            RadixNode? paramChild = node.ParametricChild;
+
+            if (staticChild != null)
+            {
+                byte[] edge = staticChild.Prefix;
+                if (cleanPath.Slice(offset).StartsWith(edge))
+                {
+                    if (paramChild == null)
+                    {
+                        // Zero-recursion tail walk when only static branch can apply
+                        node = staticChild;
+                        offset += edge.Length;
+                        continue;
+                    }
+
+                    if (MatchNode(staticChild, methodIdx, cleanPath, offset + edge.Length, captures, paramDepth, out match))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // 2. Fallback to parametric segment edge up to next '/'
+            if (paramChild != null)
+            {
+                ReadOnlySpan<byte> slice = cleanPath.Slice(offset);
+                int slashIdx = slice.IndexOf((byte)'/');
+                int segLen = slashIdx >= 0 ? slashIdx : slice.Length;
+                if (segLen > 0)
+                {
+                    captures[paramDepth] = (offset, segLen);
+                    node = paramChild;
+                    offset += segLen;
+                    paramDepth++;
+                    continue;
+                }
             }
 
             match = default;
             return false;
         }
-
-        // 1. Prioritize static prefix edge match
-        RadixNode? staticChild = node.FindStaticChildByFirstByte(cleanPath[offset]);
-        if (staticChild != null)
-        {
-            ReadOnlySpan<byte> edge = staticChild.Prefix;
-            if (cleanPath[offset..].StartsWith(edge))
-            {
-                if (MatchNode(staticChild, methodIdx, cleanPath, offset + edge.Length, captures, paramDepth, out match))
-                {
-                    return true;
-                }
-            }
-        }
-
-        // 2. Fallback to parametric segment edge up to next '/'
-        RadixNode? paramChild = node.ParametricChild;
-        if (paramChild != null)
-        {
-            ReadOnlySpan<byte> slice = cleanPath[offset..];
-            int slashIdx = slice.IndexOf((byte)'/');
-            int segLen = slashIdx >= 0 ? slashIdx : slice.Length;
-            if (segLen > 0)
-            {
-                captures[paramDepth] = (offset, segLen);
-                if (MatchNode(paramChild, methodIdx, cleanPath, offset + segLen, captures, paramDepth + 1, out match))
-                {
-                    return true;
-                }
-            }
-        }
-
-        match = default;
-        return false;
     }
 }

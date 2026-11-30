@@ -55,14 +55,14 @@ curl http://127.0.0.1:5055/v1/chat/completions -H "Content-Type: application/jso
 
 ## Benchmarks
 
-Measured on this workstation (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`):
+Measured on this workstation (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`, median of 5 runs):
 
-| Operation | Measured Latency | Measured Throughput | Notes |
-| :--- | ---: | ---: | :--- |
-| `HttpSimdParser.TryParseRequestLine` | 17.8 ns/op | 56.33 M req/s | SIMD request-line scan |
-| `HttpSimdParser.TryParseHeader` | 38.4 ns/op | 26.01 M headers/s | SIMD header + OWS trim |
-| `RadixTreeRouter.TryMatch` | 183.5 ns/op | 5.45 M matches/s | Parameterized route |
-| `PagedAttentionKernel.ComputeAttention` | 231.78 us/step | 4,315 steps/s | 1,024-token context |
+| Operation | Baseline | Optimized | Measured Throughput | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `HttpSimdParser.TryParseRequestLine` | 18.4 ns/op | 15.0 ns/op | 66.48 M req/s | SIMD line scan + unaligned version check |
+| `HttpSimdParser.TryParseHeader` | 37.3 ns/op | 9.6 ns/op | 103.97 M headers/s | Overlapping Vector256 CTL validation + OWS trim |
+| `RadixTreeRouter.TryMatch` | 201.9 ns/op | 70.3 ns/op | 14.21 M matches/s | Parameterized route, `StaticFirstBytes` index |
+| `PagedAttentionKernel.ComputeAttention` | 239.45 us/step | 110.62 us/step | 9,040 steps/s | 1,024-token GQA 32Q/8KV, paired AVX-512 K/V reuse |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands and the optional REC-1 GGUF reasoning-loop harness.
 
