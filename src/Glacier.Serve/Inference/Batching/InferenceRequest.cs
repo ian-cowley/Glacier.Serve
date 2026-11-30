@@ -6,13 +6,46 @@ using Glacier.Inference.Engine;
 
 namespace Glacier.Serve.Inference.Batching;
 
+public sealed class OpenAiToolCall
+{
+    [JsonPropertyName("index")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Index { get; set; }
+
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = "function";
+
+    [JsonPropertyName("function")]
+    public OpenAiToolCallFunction Function { get; set; } = new();
+}
+
+public sealed class OpenAiToolCallFunction
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("arguments")]
+    public string Arguments { get; set; } = "{}";
+}
+
 public sealed class ChatMessage
 {
     [JsonPropertyName("role")]
     public string Role { get; set; } = "user";
 
     [JsonPropertyName("content")]
-    public string Content { get; set; } = string.Empty;
+    public string? Content { get; set; } = string.Empty;
+
+    [JsonPropertyName("tool_calls")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<OpenAiToolCall>? ToolCalls { get; set; }
+
+    [JsonPropertyName("tool_call_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ToolCallId { get; set; }
 }
 
 public sealed class ChatTemplateKwargs
@@ -308,6 +341,12 @@ public sealed class InferenceRequest
 
     [JsonPropertyName("options")]
     public OllamaOptions? Options { get; set; }
+
+    [JsonPropertyName("tools")]
+    public JsonElement? Tools { get; set; }
+
+    [JsonPropertyName("tool_choice")]
+    public JsonElement? ToolChoice { get; set; }
 
     [JsonIgnore]
     public int EffectiveMaxTokens =>

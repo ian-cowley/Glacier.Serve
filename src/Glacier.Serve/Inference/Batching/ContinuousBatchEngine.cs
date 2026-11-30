@@ -2005,7 +2005,39 @@ public sealed class ContinuousBatchEngine : IDisposable
     {
         if (req.Messages != null && req.Messages.Count > 0)
         {
-            return FormatMessages(req.Messages, req.EffectiveEnableThinking);
+            var list = new List<(string Role, string Content)>(req.Messages.Count + 1);
+            foreach (var m in req.Messages)
+            {
+                string content = m.Content ?? string.Empty;
+                if (string.IsNullOrEmpty(content) && m.ToolCalls != null && m.ToolCalls.Count > 0)
+                {
+                    var sbTc = new StringBuilder();
+                    foreach (var tc in m.ToolCalls)
+                    {
+                        if (!string.IsNullOrEmpty(tc.Function.Name))
+                            sbTc.AppendLine($"<tool_call>\n{{\"name\": \"{tc.Function.Name}\", \"arguments\": {tc.Function.Arguments}}}\n</tool_call>");
+                    }
+                    content = sbTc.ToString().TrimEnd();
+                }
+                string role = m.Role;
+                if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
+                {
+                    role = "user";
+                    content = string.IsNullOrEmpty(m.ToolCallId)
+                        ? $"[Tool Result]\n{content}"
+                        : $"[Tool Result ({m.ToolCallId})]\n{content}";
+                }
+                list.Add((role, content));
+            }
+            if (req.Tools.HasValue)
+            {
+                string? tcSummary = OpenAiToolCallHelper.ExtractToolChoiceSummary(req.ToolChoice);
+                string? toolSys = OpenAiToolCallHelper.BuildToolSystemPrompt(req.Tools.Value, tcSummary);
+                list = OpenAiToolCallHelper.InjectToolsIntoMessages(list, toolSys);
+            }
+            bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _);
+            bool thinking = req.EffectiveEnableThinking ?? hasThinkToken;
+            return _tokenizer.FormatConversation(list, thinkingMode: thinking);
         }
         return req.Prompt ?? string.Empty;
     }
@@ -2015,7 +2047,7 @@ public sealed class ContinuousBatchEngine : IDisposable
         var list = new List<(string Role, string Content)>(messages.Count);
         foreach (var m in messages)
         {
-            list.Add((m.Role, m.Content));
+            list.Add((m.Role, m.Content ?? string.Empty));
         }
         bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _);
         bool thinking = effectiveEnableThinking ?? hasThinkToken;

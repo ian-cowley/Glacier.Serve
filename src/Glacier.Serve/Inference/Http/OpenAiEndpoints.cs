@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Inference.Engine;
 using Glacier.Serve.Core;
 using Glacier.Serve.Diagnostics;
 using Glacier.Serve.Inference.Batching;
@@ -140,6 +141,28 @@ public static class OpenAiEndpoints
                 else
                 {
                     string fullResponse = await state.Completion.Task.WaitAsync(requestCts.Token);
+                    string? outContent = fullResponse;
+                    string outReason = SanitizeFinishReason(state.FinishReason);
+                    List<OpenAiToolCall>? outToolCalls = null;
+                    if (req.Tools.HasValue)
+                    {
+                        var (cleanText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCalls(fullResponse);
+                        if (parsedCalls.Count > 0)
+                        {
+                            outContent = string.IsNullOrEmpty(cleanText) ? null : cleanText;
+                            outReason = "tool_calls";
+                            outToolCalls = new List<OpenAiToolCall>(parsedCalls.Count);
+                            foreach (var pc in parsedCalls)
+                            {
+                                outToolCalls.Add(new OpenAiToolCall
+                                {
+                                    Id = pc.Id,
+                                    Type = "function",
+                                    Function = new OpenAiToolCallFunction { Name = pc.Name, Arguments = pc.ArgumentsJson }
+                                });
+                            }
+                        }
+                    }
                     var res = new ChatCompletionResponse
                     {
                         Id = state.RequestId,
@@ -151,8 +174,8 @@ public static class OpenAiEndpoints
                             new ChatChoice
                             {
                                 Index = 0,
-                                Message = new ChatMessage { Role = "assistant", Content = fullResponse },
-                                FinishReason = SanitizeFinishReason(state.FinishReason)
+                                Message = new ChatMessage { Role = "assistant", Content = outContent, ToolCalls = outToolCalls },
+                                FinishReason = outReason
                             }
                         ],
                         Usage = new ChatUsage
