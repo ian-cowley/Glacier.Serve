@@ -2006,39 +2006,58 @@ public sealed class ContinuousBatchEngine : IDisposable
     {
         if (req.Messages != null && req.Messages.Count > 0)
         {
+            ToolDialect dialect = OpenAiToolCallHelper.DetectDialect(_tokenizer);
             var list = new List<(string Role, string Content)>(req.Messages.Count + 1);
+            var pendingToolResponses = new List<(string Name, string CallId, string Content)>();
+
+            void FlushPendingTools()
+            {
+                if (pendingToolResponses.Count == 0) return;
+                list.Add(("tool_user", OpenAiToolCallHelper.FormatToolResponseGroup(pendingToolResponses, dialect, _tokenizer)));
+                pendingToolResponses.Clear();
+            }
+
             foreach (var m in req.Messages)
             {
+                string role = m.Role;
                 string content = m.Content ?? string.Empty;
-                if (string.IsNullOrEmpty(content) && m.ToolCalls != null && m.ToolCalls.Count > 0)
+                if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
                 {
-                    var sbTc = new StringBuilder();
+                    pendingToolResponses.Add((string.Empty, m.ToolCallId ?? string.Empty, content));
+                    continue;
+                }
+
+                FlushPendingTools();
+
+                if (m.ToolCalls != null && m.ToolCalls.Count > 0)
+                {
+                    var calls = new List<(string Name, string ArgumentsJson)>(m.ToolCalls.Count);
                     foreach (var tc in m.ToolCalls)
                     {
                         if (!string.IsNullOrEmpty(tc.Function.Name))
-                            sbTc.AppendLine($"<tool_call>\n{{\"name\": \"{tc.Function.Name}\", \"arguments\": {tc.Function.Arguments}}}\n</tool_call>");
+                            calls.Add((tc.Function.Name, tc.Function.Arguments ?? "{}"));
                     }
-                    content = sbTc.ToString().TrimEnd();
-                }
-                string role = m.Role;
-                if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
-                {
-                    role = "user";
-                    content = string.IsNullOrEmpty(m.ToolCallId)
-                        ? $"[Tool Result]\n{content}"
-                        : $"[Tool Result ({m.ToolCallId})]\n{content}";
+                    if (calls.Count > 0)
+                    {
+                        string formattedCalls = OpenAiToolCallHelper.FormatAssistantToolCalls(calls, dialect, _tokenizer);
+                        content = string.IsNullOrWhiteSpace(content) ? formattedCalls : $"{content.TrimEnd()}\n{formattedCalls}";
+                    }
                 }
                 list.Add((role, content));
             }
+            FlushPendingTools();
+
+            bool hasTools = false;
             if (req.Tools.HasValue)
             {
                 string? tcSummary = OpenAiToolCallHelper.ExtractToolChoiceSummary(req.ToolChoice);
-                string? toolSys = OpenAiToolCallHelper.BuildToolSystemPrompt(req.Tools.Value, tcSummary);
+                string? toolSys = OpenAiToolCallHelper.BuildToolSystemPrompt(req.Tools.Value, tcSummary, dialect, _tokenizer);
+                hasTools = !string.IsNullOrEmpty(toolSys);
                 list = OpenAiToolCallHelper.InjectToolsIntoMessages(list, toolSys);
             }
-            bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _);
+            bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _) || _tokenizer.TryGetTokenId("<|think|>", out _);
             bool thinking = req.EffectiveEnableThinking ?? hasThinkToken;
-            return _tokenizer.FormatConversation(list, thinkingMode: thinking);
+            return _tokenizer.FormatConversation(list, thinkingMode: thinking, sanitizeSystemAndTools: !hasTools);
         }
         return req.Prompt ?? string.Empty;
     }

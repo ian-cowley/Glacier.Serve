@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` are documented here.
 
+## v1.9.1
+
+- **Dialect-Aware Native Tool Calling & Reasoning (`ContinuousBatchEngine`):** Wired `OpenAiToolCallHelper.DetectDialect(_tokenizer)` (`QwenXml` / `Gemma4` / `GenericJson`), contiguous multi-turn `tool` -> `tool_user` grouping via `FormatToolResponseGroup`, `FormatAssistantToolCalls`, `<|think|>` token detection for Gemma-4 thinking mode, and `sanitizeSystemAndTools: !hasTools` preservation.
+
 ## v1.9.0
 
 - **Transport & Security Hardening (`GlacierServeBuilder` / `GlacierServeApp`):** Added `.UseTls(X509Certificate2)` with `SslStream` TLS termination and private-key validation, `.UseBearerAuth(token, exemptPaths...)` with constant-time `FixedTimeEquals`, `.WithMaxConcurrentConnections(max)` returning `503 Service Unavailable` with socket drain, and `.WithHeaderTimeout(timeout)` closing slow clients with `408 Request Timeout`.
