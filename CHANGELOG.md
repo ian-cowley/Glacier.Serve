@@ -2,6 +2,14 @@
 
 All notable changes to `Glacier.Serve` are documented here.
 
+## v1.9.2
+
+- **Ingress & Transport Security Hardening (`GlacierServeApp` / `GlacierServeBuilder` / `HttpContext`):**
+  - Enforced `IsBearerAuthorized` immediately after header parsing and before reading `Content-Length` or chunked request bodies.
+  - Enforced `MaxHeaderCount = 128` (`431`) and rejected duplicate `Authorization`, `x-api-key`, `Content-Length`, and `TE+CL` smuggling combinations (`400`).
+  - Defaulted `.UseTls(X509Certificate2)` to TLS 1.3 only (`allowLegacyTls12 = false`) with `AllowRenegotiation = false` and exposed `HttpContext.TlsProtocol` / `HttpContext.TlsCipherSuite`.
+  - Redacted raw exception messages from `500` error responses by default with opt-in `.UseDetailedErrors(bool)`.
+
 ## v1.9.1
 
 - **Dialect-Aware Native Tool Calling & Reasoning (`ContinuousBatchEngine`):** Wired `OpenAiToolCallHelper.DetectDialect(_tokenizer)` (`QwenXml` / `Gemma4` / `GenericJson`), contiguous multi-turn `tool` -> `tool_user` grouping via `FormatToolResponseGroup`, `FormatAssistantToolCalls`, `<|think|>` token detection for Gemma-4 thinking mode, and `sanitizeSystemAndTools: !hasTools` preservation.

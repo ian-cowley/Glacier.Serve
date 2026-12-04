@@ -237,4 +237,180 @@ public class ServerIntegrationTests
         Assert.Contains("data: one", body);
         Assert.Contains("data: two", body);
     }
+
+    [Fact]
+    public async Task Server_BearerAuth_RejectsBeforeBufferingBody()
+    {
+        int port = GetAvailablePort();
+        using var app = GlacierServeApp.CreateBuilder()
+            .UsePort(port)
+            .UseBearerAuth("super-secret-token")
+            .MapPost("/secure", async ctx => await ctx.Response.WriteUtf8Async("ok"))
+            .Build();
+
+        await app.StartAsync();
+
+        using var tcp = new TcpClient { NoDelay = true };
+        await tcp.ConnectAsync(IPAddress.Loopback, port);
+        await using NetworkStream stream = tcp.GetStream();
+
+        // Send headers claiming a 1 MiB body WITHOUT sending the body bytes:
+        // pre-body auth MUST return 401 immediately rather than waiting/buffering 1 MiB.
+        byte[] reqHeaders = "POST /secure HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n"u8.ToArray();
+        await stream.WriteAsync(reqHeaders);
+        await stream.FlushAsync();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        byte[] buf = new byte[1024];
+        var sb = new StringBuilder();
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf, cts.Token);
+            if (n == 0)
+                break;
+            sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+        }
+
+        string resp = sb.ToString();
+        Assert.Contains("401 Unauthorized", resp, StringComparison.Ordinal);
+        Assert.Contains("WWW-Authenticate: Bearer", resp, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n", "400 Bad Request")]
+    [InlineData("GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: a\r\nx-api-key: b\r\n\r\n", "400 Bad Request")]
+    [InlineData("POST /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\ntest", "400 Bad Request")]
+    public async Task Server_RejectsDuplicateSensitiveOrLengthHeaders(string rawRequest, string expectedStatus)
+    {
+        int port = GetAvailablePort();
+        using var app = GlacierServeApp.CreateBuilder()
+            .UsePort(port)
+            .MapGet("/ok", async ctx => await ctx.Response.WriteUtf8Async("ok"))
+            .MapPost("/ok", async ctx => await ctx.Response.WriteUtf8Async("ok"))
+            .Build();
+
+        await app.StartAsync();
+
+        using var tcp = new TcpClient { NoDelay = true };
+        await tcp.ConnectAsync(IPAddress.Loopback, port);
+        await using NetworkStream stream = tcp.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(rawRequest));
+        await stream.FlushAsync();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        byte[] buf = new byte[1024];
+        var sb = new StringBuilder();
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf, cts.Token);
+            if (n == 0)
+                break;
+            sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+        }
+
+        Assert.Contains(expectedStatus, sb.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Server_RejectsOverMaxHeaderCount_With431()
+    {
+        int port = GetAvailablePort();
+        using var app = GlacierServeApp.CreateBuilder()
+            .UsePort(port)
+            .MapGet("/ok", async ctx => await ctx.Response.WriteUtf8Async("ok"))
+            .Build();
+
+        await app.StartAsync();
+
+        var reqBuilder = new StringBuilder("GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for (int i = 0; i < GlacierServeApp.MaxHeaderCount; i++)
+        {
+            reqBuilder.Append($"X-H-{i}: 1\r\n");
+        }
+        reqBuilder.Append("\r\n");
+
+        using var tcp = new TcpClient { NoDelay = true };
+        await tcp.ConnectAsync(IPAddress.Loopback, port);
+        await using NetworkStream stream = tcp.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(reqBuilder.ToString()));
+        await stream.FlushAsync();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        byte[] buf = new byte[1024];
+        var sb = new StringBuilder();
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf, cts.Token);
+            if (n == 0)
+                break;
+            sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+        }
+
+        Assert.Contains("431 Request Header Fields Too Large", sb.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Server_Tls_DefaultsToTls13AndExposesTelemetry_WithOptInTls12()
+    {
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var ephemeralCert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        byte[] pfxBytes = ephemeralCert.Export(X509ContentType.Pfx);
+        using var cert = X509CertificateLoader.LoadPkcs12(pfxBytes, ReadOnlySpan<char>.Empty, X509KeyStorageFlags.Exportable);
+
+        int tls13Port = GetAvailablePort();
+        using var tls13App = GlacierServeApp.CreateBuilder()
+            .UsePort(tls13Port)
+            .UseTls(cert)
+            .MapGet("/tls", async ctx => await ctx.Response.WriteUtf8Async($"{ctx.TlsProtocol}|{ctx.TlsCipherSuite.HasValue}"))
+            .Build();
+
+        await tls13App.StartAsync();
+        Assert.False(tls13App.AllowLegacyTls12);
+
+        using (var tls13Client = new HttpClient(new HttpClientHandler
+        {
+            SslProtocols = System.Security.Authentication.SslProtocols.Tls13,
+            ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+        }) { BaseAddress = new Uri($"https://127.0.0.1:{tls13Port}") })
+        {
+            string info = await tls13Client.GetStringAsync("/tls");
+            Assert.StartsWith("Tls13|", info, StringComparison.Ordinal);
+        }
+
+        // Legacy TLS 1.2 client must be rejected when allowLegacyTls12 == false
+        using (var tcp = new TcpClient())
+        {
+            await tcp.ConnectAsync(IPAddress.Loopback, tls13Port);
+            using var ssl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+            await Assert.ThrowsAnyAsync<Exception>(() => ssl.AuthenticateAsClientAsync(
+                new System.Net.Security.SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12,
+                    CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                }));
+        }
+
+        tls13App.Stop();
+
+        // Explicit allowLegacyTls12: true permits TLS 1.2
+        int tls12Port = GetAvailablePort();
+        using var tls12App = GlacierServeApp.CreateBuilder()
+            .UsePort(tls12Port)
+            .UseTls(cert, allowLegacyTls12: true)
+            .MapGet("/tls", async ctx => await ctx.Response.WriteUtf8Async($"{ctx.TlsProtocol}"))
+            .Build();
+
+        await tls12App.StartAsync();
+        Assert.True(tls12App.AllowLegacyTls12);
+
+        using var tls12Client = new HttpClient(new HttpClientHandler
+        {
+            SslProtocols = System.Security.Authentication.SslProtocols.Tls12,
+            ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+        }) { BaseAddress = new Uri($"https://127.0.0.1:{tls12Port}") };
+        string tls12Info = await tls12Client.GetStringAsync("/tls");
+        Assert.Equal("Tls12", tls12Info);
+    }
 }

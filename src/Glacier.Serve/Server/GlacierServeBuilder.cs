@@ -13,10 +13,12 @@ public sealed class GlacierServeBuilder
     private long _maxRequestBodySize = GlacierServeApp.DefaultMaxRequestBodySize;
     private readonly RadixTreeRouter _router = new();
     private X509Certificate2? _tlsCertificate;
+    private bool _allowLegacyTls12;
     private string? _bearerToken;
     private readonly HashSet<string> _authExemptPaths = new(StringComparer.Ordinal);
     private int _maxConcurrentConnections;
     private TimeSpan? _headerTimeout;
+    private bool _includeExceptionDetailsInErrors;
 
     public GlacierServeBuilder UsePort(int port)
     {
@@ -39,12 +41,19 @@ public sealed class GlacierServeBuilder
         return this;
     }
 
-    public GlacierServeBuilder UseTls(X509Certificate2 certificate)
+    public GlacierServeBuilder UseTls(X509Certificate2 certificate, bool allowLegacyTls12 = false)
     {
         ArgumentNullException.ThrowIfNull(certificate);
         if (!certificate.HasPrivateKey)
             throw new ArgumentException("TLS server certificate must include a private key.", nameof(certificate));
         _tlsCertificate = certificate;
+        _allowLegacyTls12 = allowLegacyTls12;
+        return this;
+    }
+
+    public GlacierServeBuilder UseDetailedErrors(bool enabled = true)
+    {
+        _includeExceptionDetailsInErrors = enabled;
         return this;
     }
 
@@ -113,6 +122,8 @@ public sealed class GlacierServeBuilder
             _bearerToken,
             _authExemptPaths,
             _maxConcurrentConnections,
-            _headerTimeout);
+            _headerTimeout,
+            _allowLegacyTls12,
+            _includeExceptionDetailsInErrors);
     }
 }

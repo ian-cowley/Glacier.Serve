@@ -362,7 +362,7 @@ public sealed class SplitPacketAndErrorHandlingTests
     }
 
     [Fact]
-    public async Task GlacierServeApp_PreHeaderRouteException_Returns500JsonInsteadOfClosingWithZeroBytes()
+    public async Task GlacierServeApp_PreHeaderRouteException_ReturnsRedacted500JsonByDefault_AndDetailedWhenOptedIn()
     {
         int port = GetAvailablePort();
         using var app = GlacierServeApp.CreateBuilder()
@@ -380,9 +380,30 @@ public sealed class SplitPacketAndErrorHandlingTests
         var err = JsonSerializer.Deserialize(json, ServeJsonContext.Default.ApiErrorResponse);
         Assert.NotNull(err);
         Assert.Equal("internal_server_error", err.Error.Type);
-        Assert.Equal("simulated pre-header failure", err.Error.Message);
+        Assert.Equal("Internal server error.", err.Error.Message);
 
         app.Stop();
+
+        int detailedPort = GetAvailablePort();
+        using var detailedApp = GlacierServeApp.CreateBuilder()
+            .UsePort(detailedPort)
+            .UseDetailedErrors(true)
+            .MapGet("/boom", _ => throw new InvalidOperationException("simulated pre-header failure"))
+            .Build();
+
+        await detailedApp.StartAsync();
+        using var detailedClient = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{detailedPort}") };
+        using var detailedResp = await detailedClient.GetAsync("/boom");
+        Assert.Equal(HttpStatusCode.InternalServerError, detailedResp.StatusCode);
+
+        var detailedErr = JsonSerializer.Deserialize(
+            await detailedResp.Content.ReadAsStringAsync(),
+            ServeJsonContext.Default.ApiErrorResponse);
+        Assert.NotNull(detailedErr);
+        Assert.Equal("internal_server_error", detailedErr.Error.Type);
+        Assert.Equal("simulated pre-header failure", detailedErr.Error.Message);
+
+        detailedApp.Stop();
     }
 
     [Theory]

@@ -24,6 +24,7 @@ using Glacier.Serve.Serialization;
 public sealed class GlacierServeApp : IDisposable
 {
     public const long DefaultMaxRequestBodySize = 32L * 1024 * 1024; // 32 MB
+    internal const int MaxHeaderCount = 128;
     private const int MaxChunkHeaderLineBytes = 128;
     private const int MaxChunkTrailerLines = 64;
     private const int MaxChunkTrailerBytes = 8192;
@@ -37,6 +38,8 @@ public sealed class GlacierServeApp : IDisposable
     private readonly IPAddress _address;
     private readonly RadixTreeRouter _router;
     private readonly X509Certificate2? _tlsCertificate;
+    private readonly bool _allowLegacyTls12;
+    private readonly bool _includeExceptionDetailsInErrors;
     private readonly byte[]? _bearerTokenSha256;
     private readonly HashSet<string>? _authExemptPaths;
     private readonly SemaphoreSlim? _connectionGate;
@@ -52,6 +55,8 @@ public sealed class GlacierServeApp : IDisposable
 
     public int Port => (_listener?.LocalEndpoint as IPEndPoint)?.Port ?? _port;
     public bool IsRunning => _listener != null;
+    public bool AllowLegacyTls12 => _allowLegacyTls12;
+    public bool IncludeExceptionDetailsInErrors => _includeExceptionDetailsInErrors;
 
     public long MaxRequestBodySize
     {
@@ -72,13 +77,17 @@ public sealed class GlacierServeApp : IDisposable
         string? bearerToken = null,
         IReadOnlyCollection<string>? authExemptPaths = null,
         int maxConcurrentConnections = 0,
-        TimeSpan? headerTimeout = null)
+        TimeSpan? headerTimeout = null,
+        bool allowLegacyTls12 = false,
+        bool includeExceptionDetailsInErrors = false)
     {
         _address = address;
         _port = port;
         _router = router;
         _maxRequestBodySize = maxRequestBodySize;
         _tlsCertificate = tlsCertificate;
+        _allowLegacyTls12 = allowLegacyTls12;
+        _includeExceptionDetailsInErrors = includeExceptionDetailsInErrors;
         _bearerTokenSha256 = !string.IsNullOrEmpty(bearerToken)
             ? SHA256.HashData(Encoding.UTF8.GetBytes(bearerToken))
             : null;
@@ -327,6 +336,8 @@ public sealed class GlacierServeApp : IDisposable
         try
         {
             stream = new NetworkStream(socket, ownsSocket: true);
+            SslProtocols? negotiatedTlsProtocol = null;
+            TlsCipherSuite? negotiatedTlsCipherSuite = null;
             if (_tlsCertificate != null)
             {
                 var sslStream = new SslStream(stream, leaveInnerStreamOpen: false);
@@ -340,10 +351,21 @@ public sealed class GlacierServeApp : IDisposable
                     new SslServerAuthenticationOptions
                     {
                         ServerCertificate = _tlsCertificate,
-                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        EnabledSslProtocols = _allowLegacyTls12 ? (SslProtocols.Tls13 | SslProtocols.Tls12) : SslProtocols.Tls13,
+                        AllowRenegotiation = false,
                         CertificateRevocationCheckMode = X509RevocationMode.NoCheck
                     },
                     tlsToken).ConfigureAwait(false);
+                negotiatedTlsProtocol = sslStream.SslProtocol;
+                try
+                {
+                    negotiatedTlsCipherSuite = sslStream.NegotiatedCipherSuite;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    // Cipher suite inspection may be unavailable on some OS TLS backends.
+                }
+                GlacierDiagnostics.LogDebug($"[Glacier.Serve] TLS negotiated: {negotiatedTlsProtocol} ({negotiatedTlsCipherSuite})");
             }
 
             reader = PipeReader.Create(stream);
@@ -421,6 +443,15 @@ public sealed class GlacierServeApp : IDisposable
                     break;
                 }
 
+                if (parseResult == HeaderParseResult.HeadersTooLarge)
+                {
+                    reader.AdvanceTo(buffer.End);
+                    var errResp = new HttpResponse(writer) { StatusCode = 431 };
+                    errResp.Headers["Connection"] = "close";
+                    await errResp.WriteUtf8Async("{\"error\":\"Request Header Fields Too Large\"}", connCts.Token).ConfigureAwait(false);
+                    break;
+                }
+
                 if (parseResult == HeaderParseResult.Malformed)
                 {
                     reader.AdvanceTo(buffer.End);
@@ -444,6 +475,18 @@ public sealed class GlacierServeApp : IDisposable
                 // Slice past parsed HTTP request headers locally without advancing PipeReader yet;
                 // PipeReader.AdvanceTo must only be called once per ReadAsync.
                 buffer = buffer.Slice(headerBytesConsumed);
+
+                // Enforce Bearer authentication BEFORE buffering any Content-Length or chunked body.
+                if (!IsBearerAuthorized(request))
+                {
+                    reader.AdvanceTo(buffer.Start);
+                    response.StatusCode = 401;
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.Headers["WWW-Authenticate"] = "Bearer";
+                    response.Headers["Connection"] = "close";
+                    await response.WriteUtf8Async("{\"error\":\"Unauthorized\"}", connCts.Token).ConfigureAwait(false);
+                    break;
+                }
 
                 if (isChunked)
                 {
@@ -549,18 +592,11 @@ public sealed class GlacierServeApp : IDisposable
                         GlacierDiagnostics.LogDebug($"[Glacier.Serve] Request CTS already disposed during write abort: {odex.Message}");
                     }
                 };
-                var context = new HttpContext(request, response, requestAbortedCts.Token);
-
-                if (!IsBearerAuthorized(request))
+                var context = new HttpContext(request, response, requestAbortedCts.Token)
                 {
-                    response.OnWriteAborted = null;
-                    response.StatusCode = 401;
-                    response.ContentType = "application/json; charset=utf-8";
-                    response.Headers["WWW-Authenticate"] = "Bearer";
-                    response.Headers["Connection"] = "close";
-                    await response.WriteUtf8Async("{\"error\":\"Unauthorized\"}", connCts.Token).ConfigureAwait(false);
-                    break;
-                }
+                    TlsProtocol = negotiatedTlsProtocol,
+                    TlsCipherSuite = negotiatedTlsCipherSuite
+                };
 
                 if (routeMatched)
                 {
@@ -607,7 +643,7 @@ public sealed class GlacierServeApp : IDisposable
                             {
                                 Error = new ApiErrorDetail
                                 {
-                                    Message = ex.Message,
+                                    Message = _includeExceptionDetailsInErrors ? ex.Message : "Internal server error.",
                                     Type = "internal_server_error"
                                 }
                             };
@@ -1166,7 +1202,8 @@ public sealed class GlacierServeApp : IDisposable
     {
         Incomplete = 0,
         Valid = 1,
-        Malformed = 2
+        Malformed = 2,
+        HeadersTooLarge = 3
     }
 
     private static bool HasCompleteOrInvalidLineEnding(ReadOnlySpan<byte> span)
@@ -1305,7 +1342,10 @@ public sealed class GlacierServeApp : IDisposable
         totalConsumed = reqLineConsumed;
         bool hasTransferEncoding = false;
         bool hasContentLength = false;
+        bool hasAuthorization = false;
+        bool hasApiKey = false;
         int hostCount = 0;
+        int headerCount = 0;
 
         while (headerSpan.Length > 0)
         {
@@ -1332,6 +1372,9 @@ public sealed class GlacierServeApp : IDisposable
 
             if (HttpSimdParser.TryParseHeader(headerSpan, out var hName, out var hVal, out int hConsumed))
             {
+                if (++headerCount > MaxHeaderCount)
+                    return HeaderParseResult.HeadersTooLarge;
+
                 string headerNameStr = InternCommonHeaderName(hName);
                 string headerValueStr = Encoding.UTF8.GetString(hVal);
 
@@ -1351,13 +1394,23 @@ public sealed class GlacierServeApp : IDisposable
                 }
                 else if (ReferenceEquals(headerNameStr, "Content-Length"))
                 {
-                    if (!TryParseStrictNonNegativeInt64(hVal, out long clVal))
-                        return HeaderParseResult.Malformed;
-                    if (parsedContentLength.HasValue && parsedContentLength.Value != clVal)
+                    if (hasContentLength || !TryParseStrictNonNegativeInt64(hVal, out long clVal))
                         return HeaderParseResult.Malformed;
 
                     parsedContentLength = clVal;
                     hasContentLength = true;
+                }
+                else if (ReferenceEquals(headerNameStr, "Authorization"))
+                {
+                    if (hasAuthorization)
+                        return HeaderParseResult.Malformed;
+                    hasAuthorization = true;
+                }
+                else if (ReferenceEquals(headerNameStr, "x-api-key"))
+                {
+                    if (hasApiKey)
+                        return HeaderParseResult.Malformed;
+                    hasApiKey = true;
                 }
 
                 if (hasTransferEncoding && hasContentLength)
