@@ -70,6 +70,8 @@ jobs:
         run: dotnet build tests/Glacier.Serve.Tests/Glacier.Serve.Tests.csproj --configuration Release --no-restore -p:UseLocalProjectReferences=false
 
       - name: Run non-GPU smoke tests
+        env:
+          GLACIER_SANDBOX_ALLOW_UNISOLATED_FALLBACK: '1'
         run: dotnet test tests/Glacier.Serve.Tests/Glacier.Serve.Tests.csproj --configuration Release --no-restore --no-build -p:UseLocalProjectReferences=false --filter "Hardware!=Gpu" --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s --logger "console;verbosity=normal"
 
       - name: Pack Glacier.Serve
