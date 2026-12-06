@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` are documented here.
 
+## v1.9.3
+
+- **Dependency Alignment:** Updated `Glacier.Agent` (`1.6.0`), `Glacier.Inference` (`1.11.0`), `Glacier.MemEx` (`1.3.0`), `Glacier.Polaris` (`1.2.7`), `Glacier.Rag` (`1.4.5`), `Glacier.Tensor` (`1.1.4`), and `Glacier.Tune` (`1.7.1`).
+
 ## v1.9.2
 
 - **Ingress & Transport Security Hardening (`GlacierServeApp` / `GlacierServeBuilder` / `HttpContext`):**
