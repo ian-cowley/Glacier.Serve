@@ -110,7 +110,7 @@ public sealed class HttpResponse
 
         ReadOnlySpan<byte> httpPrefix = "HTTP/1.1 "u8;
         ReadOnlySpan<byte> ctPrefix = "\r\nContent-Type: "u8;
-        ReadOnlySpan<byte> serverHeader = "\r\nServer: Glacier.Serve/1.9.3 (.NET 10)\r\n"u8;
+        ReadOnlySpan<byte> serverHeader = "\r\nServer: Glacier.Serve/1.9.4 (.NET 10)\r\n"u8;
         ReadOnlySpan<byte> clPrefix = "Content-Length: "u8;
         ReadOnlySpan<byte> teChunked = "Transfer-Encoding: chunked\r\n"u8;
         ReadOnlySpan<byte> crlf = "\r\n"u8;
