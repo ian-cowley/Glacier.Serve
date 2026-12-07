@@ -26,9 +26,9 @@ await app.StartAsync();
 
 ### Builder & Route Options
 - **Bind Address & Port:** `.UseHost("127.0.0.1" | "0.0.0.0" | "*")`, `.UsePort(port)`.
-- **TLS Termination:** `.UseTls(X509Certificate2)` validates that the certificate holds a private key and negotiates TLS 1.2/1.3 via `SslStream`.
-- **Bearer Authentication:** `.UseBearerAuth(bearerToken, params string[] exemptPaths)` compares incoming `Authorization: Bearer ...` headers using constant-time `CryptographicOperations.FixedTimeEquals` and returns `401 Unauthorized` for unmatched requests.
-- **Overload & Slowloris Controls:** `.WithMaxConcurrentConnections(max)` sheds excess load with `503 Service Unavailable`; `.WithHeaderTimeout(timeout)` closes stalled connections with `408 Request Timeout`.
+- **TLS Termination:** `.UseTls(X509Certificate2, bool allowLegacyTls12 = false)` validates that the certificate holds a private key, defaults to TLS 1.3 only (`AllowRenegotiation = false`), and records negotiated `HttpContext.TlsProtocol` / `HttpContext.TlsCipherSuite`.
+- **Pre-Body Bearer Authentication & Header Guards:** `.UseBearerAuth(bearerToken, params string[] exemptPaths)` hashes incoming `Authorization: Bearer ...` or `x-api-key` headers with SHA-256 and compares via `CryptographicOperations.FixedTimeEquals` immediately after header parsing (returning `401 Unauthorized` before reading `Content-Length` or chunked request bodies). `GlacierServeApp` also rejects > 128 headers (`431`) and duplicate `Host`/`Authorization`/`x-api-key`/`Content-Length` or combined `Transfer-Encoding` + `Content-Length` smuggling attempts (`400 Bad Request`).
+- **Overload, Error Redaction & Slowloris Controls:** `.WithMaxConcurrentConnections(max)` sheds excess load with `503 Service Unavailable`; `.WithHeaderTimeout(timeout)` closes stalled connections with `408 Request Timeout`; `.UseDetailedErrors(bool)` controls whether unhandled `500` responses include exception messages (redacted by default).
 - **Custom Routing:** Register routes on either the builder or built `GlacierServeApp` via `MapGet`, `MapPost`, `MapPut`, and `MapDelete` (supports route parameters such as `/api/items/{id}`).
 
 ---
@@ -55,7 +55,7 @@ app.MapInference(engine, defaultModelName: "qwen2.5-7b-instruct");
 ```
 
 `MapInference` registers:
-- **OpenAI routes (`OpenAiEndpoints`):** `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models` (see [reference/chat_formatting_and_stop_tokens.md](reference/chat_formatting_and_stop_tokens.md)).
+- **OpenAI routes (`OpenAiEndpoints`):** `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models` (see [reference/chat_formatting_and_stop_tokens.md](reference/chat_formatting_and_stop_tokens.md)). `ContinuousBatchEngine` detects the model's tool dialect (`OpenAiToolCallHelper.DetectDialect`: `QwenXml`, `Gemma4`, or `GenericJson`), groups contiguous `tool` messages into `tool_user` turns via `FormatToolResponseGroup`, formats assistant `ToolCalls` via `FormatAssistantToolCalls`, and enables thinking mode when `<think>` or Gemma-4 `<|think|>` tokens exist in the tokenizer (unless overridden on the request).
 - **Ollama routes (`OllamaEndpoints`):** `POST /api/chat`, `POST /api/generate`, `GET /api/tags`.
 - **Health & Metrics (`MetricsEndpoint`):** `GET /health` (includes GPU/NPU hardware status via `MetricsEndpointOptions`), `GET /metrics` (JSON or Prometheus text), `GET /v1/sleep/status`, and `POST /v1/sleep/trigger`.
 

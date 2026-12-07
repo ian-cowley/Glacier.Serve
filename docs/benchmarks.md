@@ -25,12 +25,25 @@ dotnet run --project benchmarks/Glacier.Serve.Benchmarks/Glacier.Serve.Benchmark
 
 ## Measured Microbenchmarks
 
-| Benchmark | Baseline | Optimized (Median) | Speedup | Scope |
+| Benchmark | Baseline | Optimized (Median / Current) | Speedup | Scope |
 | :--- | ---: | ---: | ---: | :--- |
-| `HttpSimdParser.TryParseRequestLine` | 18.4 ns/op (54.27 M req/s) | 15.0 ns/op (66.48 M req/s) | 1.23x | 2,000,000 iterations |
-| `HttpSimdParser.TryParseHeader` | 37.3 ns/op (26.82 M headers/s) | 9.6 ns/op (103.97 M headers/s) | 3.89x | 2,000,000 iterations |
-| `RadixTreeRouter.TryMatch` (`/api/v1/workspaces/{wsId}/documents/{docId}`) | 201.9 ns/op (4.95 M matches/s) | 70.3 ns/op (14.21 M matches/s) | 2.87x | 2,000,000 iterations |
-| `PagedAttentionKernel.ComputeAttention` (1,024 ctx, 32Q/8KV heads, dim 128) | 239.45 us/step (4,176 steps/s) | 110.62 us/step (9,040 steps/s) | 2.16x | 1,000 iterations |
+| `HttpSimdParser.TryParseRequestLine` | 18.4 ns/op (54.27 M req/s) | 15.1 ns/op (66.11 M req/s) | 1.22x | 2,000,000 iterations |
+| `HttpSimdParser.TryParseHeader` | 37.3 ns/op (26.82 M headers/s) | 11.9 ns/op (83.92 M headers/s) | 3.13x | 2,000,000 iterations |
+| `RadixTreeRouter.TryMatch` (`/api/v1/workspaces/{wsId}/documents/{docId}`) | 201.9 ns/op (4.95 M matches/s) | 143.5 ns/op (6.97 M matches/s) | 1.41x | 2,000,000 iterations |
+| `PagedAttentionKernel.ComputeAttention` (1,024 ctx, 32Q/8KV heads, dim 128) | 239.45 us/step (4,176 steps/s) | 116.94 us/step (8,551 steps/s) | 2.05x | 1,000 iterations |
+
+## Dialect Tool-Call Parsing & Pre-Body Ingress Security (Release)
+
+Measured in `Release` (`net10.0`, warmup + `GC.GetAllocatedBytesForCurrentThread()`):
+
+| Operation | Workload | Latency | Throughput | Allocations |
+| :--- | :--- | ---: | ---: | ---: |
+| `OpenAiToolCallHelper.ExtractToolCallsAndReasoning` | `QwenXml` + `<think>` block (`50,000` iters) | `4.912 us/op` | `203,570 ops/s` | `5,448 B/op` |
+| `OpenAiToolCallHelper.ExtractToolCallsAndReasoning` | `Gemma4` + `<|channel>thought` (`50,000` iters) | `3.827 us/op` | `261,307 ops/s` | `4,920 B/op` |
+| `OpenAiToolCallHelper.FormatAssistantToolCalls` | `Gemma4` tool call serialization (`50,000` iters) | `1.329 us/op` | `752,363 ops/s` | `1,208 B/op` |
+| `GlacierServeApp.IsBearerAuthorized` | `SHA-256` + `CryptographicOperations.FixedTimeEquals` (`1,000,000` iters) | `367.6 ns/op` | `2,720,669 checks/s` | `0.0 B/op` |
+| `GlacierServeApp` Loopback Pre-Body `401` | `POST` claiming `Content-Length: 1048576` rejected before body read (`200` conns) | `0.554 ms/conn` | `1,806 conns/s` | — |
+| `GlacierServeApp` Loopback `TE+CL` Smuggling `400` | `Transfer-Encoding: chunked` + `Content-Length` rejected (`200` conns) | `0.503 ms/conn` | `1,986 conns/s` | — |
 
 ## Optimization Notes
 

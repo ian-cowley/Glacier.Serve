@@ -43,7 +43,7 @@ curl http://127.0.0.1:5055/v1/chat/completions -H "Content-Type: application/jso
 
 ## What You Can Do
 
-- **Serve OpenAI & Ollama APIs (`MapInference`):** Expose `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/api/chat`, `/api/generate`, `/api/tags`, `/health`, and `/metrics` with SSE and NDJSON streaming.
+- **Serve OpenAI & Ollama APIs (`MapInference`):** Expose `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/api/chat`, `/api/generate`, `/api/tags`, `/health`, and `/metrics` with SSE and NDJSON streaming, dialect-aware OpenAI tool calling (`QwenXml`, `Gemma4`, `GenericJson` via `OpenAiToolCallHelper.DetectDialect`), and automatic `<think>` / Gemma-4 `<|think|>` thinking-mode detection.
 - **Run continuous batching with paged KV caches (`ContinuousBatchEngine`):** Admits and evicts sequences at every decode tick, interleaves chunked prompt prefill (`PrefillChunkSize = 128`), supports `Fp32`, `Fp16`, `Fp8`, `Q8_0`, and `Q4_0` KV cache precision, prefix block sharing with copy-on-write, LoRA adapters, and speculative decoding.
 - **Harden HTTP ingress (`GlacierServeBuilder`):** Configure TLS 1.3 (`UseTls`, optional `allowLegacyTls12`) with negotiated cipher telemetry, pre-body constant-time Bearer token auth (`UseBearerAuth`), header-count & smuggling guards, connection admission caps (`WithMaxConcurrentConnections` returning `503`), Slowloris header timeouts (`WithHeaderTimeout` returning `408`), default `500` error redaction (`UseDetailedErrors`), and max body sizes.
 - **Stream DataFrames & tensors:** Write `Glacier.Polaris` `DataFrame` payloads as Arrow IPC or JSON, and stream binary/JSON `Glacier.Tensor` weights over chunked `PipeWriter` responses.
@@ -59,10 +59,12 @@ Measured on this workstation (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370
 
 | Operation | Baseline | Optimized | Measured Throughput | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `HttpSimdParser.TryParseRequestLine` | 18.4 ns/op | 15.0 ns/op | 66.48 M req/s | SIMD line scan + unaligned version check |
-| `HttpSimdParser.TryParseHeader` | 37.3 ns/op | 9.6 ns/op | 103.97 M headers/s | Overlapping Vector256 CTL validation + OWS trim |
-| `RadixTreeRouter.TryMatch` | 201.9 ns/op | 70.3 ns/op | 14.21 M matches/s | Parameterized route, `StaticFirstBytes` index |
-| `PagedAttentionKernel.ComputeAttention` | 239.45 us/step | 110.62 us/step | 9,040 steps/s | 1,024-token GQA 32Q/8KV, paired AVX-512 K/V reuse |
+| `HttpSimdParser.TryParseRequestLine` | 18.4 ns/op | 15.1 ns/op | 66.11 M req/s | SIMD line scan + unaligned version check |
+| `HttpSimdParser.TryParseHeader` | 37.3 ns/op | 11.9 ns/op | 83.92 M headers/s | Overlapping Vector256 CTL validation + OWS trim |
+| `RadixTreeRouter.TryMatch` | 201.9 ns/op | 143.5 ns/op | 6.97 M matches/s | Parameterized route, `StaticFirstBytes` index |
+| `PagedAttentionKernel.ComputeAttention` | 239.45 us/step | 116.94 us/step | 8,551 steps/s | 1,024-token GQA 32Q/8KV, paired AVX-512 K/V reuse |
+| `OpenAiToolCallHelper.ExtractToolCallsAndReasoning` | — | 3.827 / 4.912 us/op | 261k / 204k ops/s | `Gemma4` (`<\|channel>thought`) / `QwenXml` (`<think>`) |
+| `GlacierServeApp.IsBearerAuthorized` | — | 367.6 ns/op | 2.72 M checks/s | `0.0 B/op` pre-body SHA-256 + `FixedTimeEquals` |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands and the optional REC-1 GGUF reasoning-loop harness.
 
@@ -73,7 +75,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands and the o
 - [Benchmarks](docs/benchmarks.md) — Microbenchmark commands and optional REC-1 GGUF suite
 - [PagedAttention & YaRN RoPE](docs/explanation/paged_yarn_rope_serving.md) — 1M-context virtual block addressing and YaRN phase invariance
 - [OpenAI Wire Reference](docs/reference/chat_formatting_and_stop_tokens.md) — Endpoint schemas, stop-token suppression, and SSE chunk format
-- [Changelog](CHANGELOG.md) — Release history (`v1.1.1` – `v1.9.0`)
+- [Changelog](CHANGELOG.md) — Release history (`v1.1.1` – `v1.9.5`)
 
 ## License & Credits
 
