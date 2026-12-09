@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` are documented here.
 
+## v1.9.8 (2026-12-09)
+
+- Aligned `Glacier.Inference` (`1.13.1`), `Glacier.Rag` (`1.5.1`), `Glacier.MemEx` (`1.6.1`), and `Glacier.Tune` (`1.8.1`) dependencies.
+
 ## v1.9.6
 
 - Aligned `Glacier.Tensor` (`1.3.0`) and `Glacier.Tune` (`1.7.4`) dependencies.
