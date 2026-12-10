@@ -1,14 +1,14 @@
-![Glacier.Serve Banner](assets/glacier_serve_banner.jpg)
+![Glacier.Serve Banner](assets/banner.jpg)
 
 # Glacier.Serve
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet](https://img.shields.io/nuget/v/Glacier.Serve.svg)](https://www.nuget.org/packages/Glacier.Serve/)
-[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-66fcf1.svg)](https://glaciersoftware.dev/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Serve` is a Native AOT HTTP server and continuous-batching LLM inference engine for .NET 10. It combines a `System.IO.Pipelines` SIMD HTTP/1.1 parser and radix router with paged KV-cache management so multiple concurrent prompts share GPU or CPU memory without large static allocations.
+`Glacier.Serve` is a Native AOT HTTP server and continuous-batching LLM inference engine for .NET 10+. It combines a `System.IO.Pipelines` SIMD HTTP/1.1 parser and radix router with paged KV-cache management so multiple concurrent prompts share GPU or CPU memory without large static allocations.
 
 It is built for .NET developers embedding OpenAI-compatible (`/v1/*`) and Ollama-compatible (`/api/*`) model serving, or streaming columnar DataFrames and tensors over HTTP without Kestrel or Python sidecars.
 
