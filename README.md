@@ -8,9 +8,7 @@
 [![NuGet](https://img.shields.io/nuget/v/Glacier.Serve.svg)](https://www.nuget.org/packages/Glacier.Serve/)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Serve` is a Native AOT HTTP server and continuous-batching LLM inference engine for .NET 10+. It combines a `System.IO.Pipelines` SIMD HTTP/1.1 parser and radix router with paged KV-cache management so multiple concurrent prompts share GPU or CPU memory without large static allocations.
-
-It is built for .NET developers embedding OpenAI-compatible (`/v1/*`) and Ollama-compatible (`/api/*`) model serving, or streaming columnar DataFrames and tensors over HTTP without Kestrel or Python sidecars.
+`Glacier.Serve` is a Native AOT HTTP server and multi-protocol inference engine for .NET 10+. It pairs a SIMD HTTP/1.1 parser and radix router with continuous LLM batching. It also provides dynamic tensor micro-batching and KServe v2 / TensorFlow Serving v1 endpoints without Kestrel or Python sidecars.
 
 ## Install
 
@@ -20,62 +18,86 @@ dotnet add package Glacier.Serve
 
 ## Quick Start
 
+### Serve Generic Models (TF Serving v1, KServe v2 REST/Binary & gRPC)
+
+```csharp
+using Glacier.Serve.Inference.Http;
+using Glacier.Serve.Models;
+using Glacier.Serve.Server;
+
+await using var registry = new ModelRegistry();
+var meta = new ModelMetadata(
+    "linear",
+    "1",
+    "glacier",
+    [new ModelTensorSpec("x", ModelDataType.FP32, [-1, 2])],
+    [new ModelTensorSpec("y", ModelDataType.FP32, [-1, 1])]);
+
+await registry.LoadVersionAsync("linear", "1", new DelegateModelPredictor(meta, (inputs, _) =>
+{
+    var x = inputs[0].AsFloatSpan();
+    return ValueTask.FromResult<IReadOnlyList<ModelTensor>>([
+        ModelTensor.FromFloats("y", [1, 1], [x[0] + x[1]])
+    ]);
+}), new ModelWarmupOptions(Iterations: 3));
+
+using var app = GlacierServeApp.CreateBuilder().UsePort(5055).Build();
+app.MapModelServingEndpoints(registry);
+await app.StartAsync();
+```
+
+### Serve GGUF LLMs (OpenAI & Ollama)
+
 ```csharp
 using Glacier.Serve.Inference.Batching;
 using Glacier.Serve.Inference.Http;
 using Glacier.Serve.Server;
 
 using var engine = new ContinuousBatchEngine("models/Qwen2.5-7B-Instruct-Q4_K_M.gguf", totalKvBlocks: 1024);
-
-using var app = GlacierServeApp.CreateBuilder()
-    .UsePort(5055)
-    .Build();
-
+using var app = GlacierServeApp.CreateBuilder().UsePort(5055).Build();
 app.MapInference(engine, defaultModelName: "qwen2.5-7b-instruct");
 await app.StartAsync();
 ```
 
-Query the running server with standard OpenAI or Ollama clients:
-
-```powershell
-curl http://127.0.0.1:5055/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"qwen2.5-7b-instruct\",\"messages\":[{\"role\":\"user\",\"content\":\"Explain PagedAttention:\"}],\"max_tokens\":64,\"stream\":true}"
-```
-
 ## What You Can Do
 
-- **Serve OpenAI & Ollama APIs (`MapInference`):** Expose `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/api/chat`, `/api/generate`, `/api/tags`, `/health`, and `/metrics` with SSE and NDJSON streaming, dialect-aware OpenAI tool calling (`QwenXml`, `Gemma4`, `GenericJson` via `OpenAiToolCallHelper.DetectDialect`), and automatic `<think>` / Gemma-4 `<|think|>` thinking-mode detection.
-- **Run continuous batching with paged KV caches (`ContinuousBatchEngine`):** Admits and evicts sequences at every decode tick, interleaves chunked prompt prefill (`PrefillChunkSize = 128`), supports `Fp32`, `Fp16`, `Fp8`, `Q8_0`, and `Q4_0` KV cache precision, prefix block sharing with copy-on-write, LoRA adapters, and speculative decoding.
-- **Harden HTTP ingress (`GlacierServeBuilder`):** Configure TLS 1.3 (`UseTls`, optional `allowLegacyTls12`) with negotiated cipher telemetry, pre-body constant-time Bearer token auth (`UseBearerAuth`), header-count & smuggling guards, connection admission caps (`WithMaxConcurrentConnections` returning `503`), Slowloris header timeouts (`WithHeaderTimeout` returning `408`), default `500` error redaction (`UseDetailedErrors`), and max body sizes.
-- **Stream DataFrames & tensors:** Write `Glacier.Polaris` `DataFrame` payloads as Arrow IPC or JSON, and stream binary/JSON `Glacier.Tensor` weights over chunked `PipeWriter` responses.
-- **Add sleep consolidation & sandboxed peer bounce:** Wire `AutonomousSleepDaemon` / `SleepMemoryService` (`/api/sleep/status`, `/api/sleep/trigger`) and `PeerBounceService` (`MapPeerBounce`) for background distillation and compiler-verified retries.
+- **Host multi-version models (`ModelRegistry`):** Load `IModelPredictor` versions, run `ModelWarmupRunner` checks before `Ready`, hot-swap via `PromoteVersion`, drain in-flight requests in `UnloadVersionAsync`, and split traffic with `TrafficSplitPolicy` canary and async shadow mirroring.
+- **Micro-batch fixed and ragged tensors (`DynamicMicroBatcher`):** Group concurrent requests up to `MaxBatchSize` or `MaxBatchDelayMs`, zero-pad ragged dimensions with `{name}_lengths` `INT32` metadata, and unbatch results back to each caller.
+- **Expose TensorFlow Serving v1 & KServe v2:** Serve `/v1/models/*` (`instances` and `inputs`), `/v2/health/*`, `/v2/models/*` (JSON and `Inference-Header-Content-Length` binary extension), and native `application/grpc` Protobuf frames via `KServeGrpcCodec`.
+- **Run continuous LLM batching (`ContinuousBatchEngine`):** Expose OpenAI (`/v1/*`) and Ollama (`/api/*`) APIs with paged KV memory (`Fp32` to `Q4_0`), prefix sharing, LoRA adapters, speculative decoding, and dialect-aware tool calling.
+- **Harden HTTP ingress (`GlacierServeBuilder`):** Configure TLS 1.3 (`UseTls`), pre-body Bearer authentication (`UseBearerAuth`), connection caps (`WithMaxConcurrentConnections`), header timeouts (`WithHeaderTimeout`), and DataFrame/tensor streaming.
 
 ## Platform & Compatibility
 
-`Glacier.Serve` targets `.NET 10` (`net10.0`) with source-generated serialization (`ServeJsonContext`). Inference execution uses CUDA FP16 via `CudaPagedTransformerRunner` when a supported NVIDIA GPU is present and falls back automatically to SIMD `PagedTransformerRunner` on CPU.
+`Glacier.Serve` targets `.NET 10` (`net10.0`) with `IsAotCompatible=true`, `EnableTrimAnalyzer=true`, and source-generated JSON (`ServeJsonContext` and `ModelServeJsonContext`). GPU execution uses CUDA via `CudaPagedTransformerRunner` when present and falls back to CPU SIMD (`PagedTransformerRunner`).
 
 ## Benchmarks
 
-Measured on this workstation (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`, median of 5 runs):
+Measured on physical hardware (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`):
 
-| Operation | Baseline | Optimized | Measured Throughput | Notes |
-| :--- | ---: | ---: | ---: | :--- |
-| `HttpSimdParser.TryParseRequestLine` | 18.4 ns/op | 15.1 ns/op | 66.11 M req/s | SIMD line scan + unaligned version check |
-| `HttpSimdParser.TryParseHeader` | 37.3 ns/op | 11.9 ns/op | 83.92 M headers/s | Overlapping Vector256 CTL validation + OWS trim |
-| `RadixTreeRouter.TryMatch` | 201.9 ns/op | 143.5 ns/op | 6.97 M matches/s | Parameterized route, `StaticFirstBytes` index |
-| `PagedAttentionKernel.ComputeAttention` | 239.45 us/step | 116.94 us/step | 8,551 steps/s | 1,024-token GQA 32Q/8KV, paired AVX-512 K/V reuse |
-| `OpenAiToolCallHelper.ExtractToolCallsAndReasoning` | — | 3.827 / 4.912 us/op | 261k / 204k ops/s | `Gemma4` (`<\|channel>thought`) / `QwenXml` (`<think>`) |
-| `GlacierServeApp.IsBearerAuthorized` | — | 367.6 ns/op | 2.72 M checks/s | `0.0 B/op` pre-body SHA-256 + `FixedTimeEquals` |
+| Operation | Latency / Mean | Throughput / Alloc | Notes |
+| :--- | ---: | ---: | :--- |
+| `TrafficSplitPolicy.SelectRoute` | `6.72 ns/op` | `148.7 M/s` (`0 B`) | Exact basis-point canary routing |
+| `KServeGrpcCodec` Decode Framed `[8x16 FP32]` | `473.4 ns/op` | `2.11 M/s` (`2,832 B`) | Pure C# AOT Protobuf wire parser |
+| `KServeGrpcCodec` Round-Trip `[8x16 FP32]` | `1.22 us/op` | `822k/s` (`6,784 B`) | Encode, frame, deframe, decode |
+| `ModelTensorJsonCodec` Parse+Write `[8x16 FP32]` | `10.62 us/op` | `94.2k/s` (`1,424 B`) | `JsonDocument` + `Utf8JsonWriter` |
+| `DynamicMicroBatcher` Fixed `[8x16]` | `10.30 us/batch` | `97.1k batches/s` | 8 concurrent callers, batched & unbatched |
+| `DynamicMicroBatcher` Ragged `[8x4..25]` | `8.28 us/batch` | `120.7k batches/s` | Zero-padding + `_lengths` + unbatching |
+| `HttpSimdParser.TryParseRequestLine` | `15.1 ns/op` | `66.11 M req/s` | SIMD line scan (`2M` iters) |
+| `HttpSimdParser.TryParseHeader` | `11.9 ns/op` | `83.92 M headers/s` | `Vector256` CTL check + OWS trim |
+| `RadixTreeRouter.TryMatch` | `143.5 ns/op` | `6.97 M matches/s` | Parameterized route, `StaticFirstBytes` |
+| `PagedAttentionKernel.ComputeAttention` | `116.94 us/step` | `8,551 steps/s` | 1,024-ctx GQA 32Q/8KV, AVX-512 |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands and the optional REC-1 GGUF reasoning-loop harness.
+See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands and full tables.
 
 ## Documentation
 
-- [User Manual](docs/manual.md) — Server builder API, OpenAI/Ollama/metrics endpoints, continuous batching, sleep consolidation, Peer Bounce, and DataFrame/tensor streaming
-- [Architecture](docs/architecture.md) — Socket pipeline, radix router, paged KV block tables, continuous batching loop, and AOT JSON serialization
-- [Benchmarks](docs/benchmarks.md) — Microbenchmark commands and optional REC-1 GGUF suite
-- [PagedAttention & YaRN RoPE](docs/explanation/paged_yarn_rope_serving.md) — 1M-context virtual block addressing and YaRN phase invariance
-- [OpenAI Wire Reference](docs/reference/chat_formatting_and_stop_tokens.md) — Endpoint schemas, stop-token suppression, and SSE chunk format
-- [Changelog](CHANGELOG.md) — Release history (`v1.1.1` – `v1.9.5`)
+- [User Manual](docs/manual.md) — Server builder, `ModelRegistry`, `DynamicMicroBatcher`, TF Serving v1, KServe v2 REST/gRPC, and LLM endpoints
+- [Architecture](docs/architecture.md) — Ingress pipeline, model lifecycle, micro-batching, protocol codecs, and paged KV caches
+- [Benchmarks](docs/benchmarks.md) — BenchmarkDotNet suites and measured workstation telemetry
+- [PagedAttention & YaRN RoPE](docs/explanation/paged_yarn_rope_serving.md) — Virtual block addressing and YaRN phase invariance
+- [OpenAI Wire Reference](docs/reference/chat_formatting_and_stop_tokens.md) — Endpoint schemas, stop tokens, and SSE chunks
+- [Changelog](CHANGELOG.md) — Release history (`v1.1.1` – `v1.10.0`)
 
 ## License & Credits
 

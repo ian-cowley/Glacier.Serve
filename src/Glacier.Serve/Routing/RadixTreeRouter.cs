@@ -406,6 +406,28 @@ public sealed class RadixTreeRouter : IRouter
                 int segLen = slashIdx >= 0 ? slashIdx : slice.Length;
                 if (segLen > 0)
                 {
+                    byte[] firstBytes = paramChild.StaticFirstBytes;
+                    if (firstBytes.Length > 0)
+                    {
+                        ReadOnlySpan<byte> segment = slice.Slice(0, segLen);
+                        for (int i = 0; i < firstBytes.Length; i++)
+                        {
+                            byte fb = firstBytes[i];
+                            if (fb == (byte)'/')
+                                continue;
+
+                            RadixNode suffixChild = paramChild.StaticChildren[i];
+                            byte[] suffix = suffixChild.Prefix;
+                            int sepIdx = segment.LastIndexOf(fb);
+                            if (sepIdx > 0 && segment.Slice(sepIdx).StartsWith(suffix))
+                            {
+                                captures[paramDepth] = (offset, sepIdx);
+                                if (MatchNode(suffixChild, methodIdx, cleanPath, offset + sepIdx + suffix.Length, captures, paramDepth + 1, out match))
+                                    return true;
+                            }
+                        }
+                    }
+
                     captures[paramDepth] = (offset, segLen);
                     node = paramChild;
                     offset += segLen;

@@ -12,17 +12,17 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Serve</PackageId>
-    <Version>1.9.9</Version>
+    <Version>1.10.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
-    <Description>Ultra-low-latency, Native AOT web and LLM inference microservices engine for .NET 10. Features PagedAttention, Continuous Iteration Batching, SIMD HTTP delimiter scanning, zero-allocation Radix Tree routing, Glacier.Storage Arrow streaming, direct Polaris/Tensor streaming, and Autonomous Sleep Consolidation Daemons.</Description>
+    <Description>Ultra-low-latency, Native AOT web and ML/LLM inference microservices engine for .NET 10. Features PagedAttention, Continuous Iteration Batching, DynamicMicroBatcher (fixed + ragged), ModelRegistry (hot-swap, warmup, canary/shadow), TF Serving v1 &amp; KServe v2 REST/Binary/gRPC, SIMD HTTP delimiter scanning, zero-allocation Radix Tree routing, and Arrow/Polaris/Tensor streaming.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ian-cowley/Glacier.Serve</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ian-cowley/Glacier.Serve.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>http;web;api;vllm;ollama;paged-attention;continuous-batching;llm;inference;simd;radix-tree;arrow-ipc;storage;net10;aot;glacier;continual-learning;sleep</PackageTags>
+    <PackageTags>http;web;api;vllm;ollama;kserve;tf-serving;grpc;micro-batching;model-registry;canary;paged-attention;continuous-batching;llm;inference;simd;radix-tree;arrow-ipc;storage;net10;aot;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.9.9: Aligned Glacier.Agent 1.9.0 (SSE StrixTeamClient streaming, prefer_member routing, SharedContextProvider).</PackageReleaseNotes>
+    <PackageReleaseNotes>v1.10.0: Added generic ModelRegistry (zero-downtime hot-swap, warmup, canary/shadow TrafficSplitPolicy), DynamicMicroBatcher (fixed + ragged zero-padding), TF Serving v1 REST, KServe v2 REST + binary tensor extension, and pure C# Native AOT KServe v2 gRPC framing (KServeGrpcCodec).</PackageReleaseNotes>
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -34,6 +34,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Glacier.Serve.Tests" />
+    <InternalsVisibleTo Include="Glacier.Serve.Benchmarks" />
   </ItemGroup>
 
   <ItemGroup>

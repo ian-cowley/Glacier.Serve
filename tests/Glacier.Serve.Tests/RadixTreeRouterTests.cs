@@ -67,4 +67,23 @@ public class RadixTreeRouterTests
         bool matched = router.TryMatch(HttpMethod.Get, "/"u8, out _);
         Assert.True(matched);
     }
+
+    [Fact]
+    public void Router_MatchesParamWithLiteralActionSuffix()
+    {
+        var router = new RadixTreeRouter();
+        router.AddRoute(HttpMethod.Get, "/v1/models/{name}", ctx => ValueTask.CompletedTask);
+        router.AddRoute(HttpMethod.Post, "/v1/models/{name}:predict", ctx => ValueTask.CompletedTask);
+        router.AddRoute(HttpMethod.Post, "/v1/models/{name}/versions/{version}:predict", ctx => ValueTask.CompletedTask);
+
+        Assert.True(router.TryMatch(HttpMethod.Get, "/v1/models/resnet50"u8, out var getMatch));
+        Assert.Equal("resnet50", getMatch.GetParam("name"));
+
+        Assert.True(router.TryMatch(HttpMethod.Post, "/v1/models/resnet50:predict"u8, out var predMatch));
+        Assert.Equal("resnet50", predMatch.GetParam("name"));
+
+        Assert.True(router.TryMatch(HttpMethod.Post, "/v1/models/resnet50/versions/42:predict"u8, out var verPredMatch));
+        Assert.Equal("resnet50", verPredMatch.GetParam("name"));
+        Assert.Equal("42", verPredMatch.GetParam("version"));
+    }
 }

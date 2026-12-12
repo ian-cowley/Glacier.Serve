@@ -1,6 +1,20 @@
 # Changelog
 
-All notable changes to `Glacier.Serve` are documented here.
+All notable changes to `Glacier.Serve` appear below.
+
+## v1.10.0 (2026-12-12)
+
+- **Generic Model Registry & Lifecycle (`Glacier.Serve.Models`):**
+  - Added `IModelPredictor`, `DelegateModelPredictor`, and `ModelTensor` supporting `FP32`, `FP64`, `INT32`, `INT64`, `INT8`, `UINT8`, `BOOL`, and `BYTES` with KServe little-endian binary packing.
+  - Added `ModelRegistry` with multi-model hosting, `ModelWarmupRunner` (`Loading -> WarmingUp -> Ready` with dynamic `-1` dimension synthesis), and zero-downtime `LoadVersionAsync`, `PromoteVersion`, and ref-counted `UnloadVersionAsync`.
+  - Added `TrafficSplitPolicy` for exact basis-point canary percentage routing and async shadow mirroring with latency and output-divergence metrics.
+- **Dynamic Micro-Batching (`DynamicMicroBatcher`):**
+  - Batches concurrent fixed-shape and ragged-shape tensor requests (`MaxBatchSize`, `MaxBatchDelayMs`) with automatic zero-padding, `{name}_lengths` `INT32` metadata injection, and unbatching back to each caller's `TaskCompletionSource`.
+- **TensorFlow Serving v1 & KServe v2 Protocol Endpoints (`Glacier.Serve.Inference.Http`):**
+  - Added `TensorFlowServingEndpoints` (`GET /v1/models/{name}`, `GET /v1/models/{name}/versions/{version}/metadata`, `POST /v1/models/{name}:predict`, `POST /v1/models/{name}/versions/{version}:predict`) supporting both `instances` and `inputs` schemas with `RadixTreeRouter` suffix parameter matching.
+  - Added `KServeEndpoints` (`GET /v2/health/live`, `GET /v2/health/ready`, `GET /v2/models/{name}`, `GET /v2/models/{name}/ready`, `POST /v2/models/{name}/infer`, `POST /v2/models/{name}/versions/{version}/infer`) supporting JSON and `Inference-Header-Content-Length` binary tensor payloads.
+  - Added pure C# Native AOT `KServeGrpcCodec` and `KServeGrpcEndpoints` for `inference.GRPCInferenceService` (`ServerLive`, `ServerReady`, `ModelReady`, `ModelInfer`) over `application/grpc` with `InferTensorContents` and `raw_input_contents` / `raw_output_contents`.
+  - Added source-generated `ModelServeJsonContext` and `ModelTensorJsonCodec`.
 
 ## v1.9.9 (2026-12-10)
 

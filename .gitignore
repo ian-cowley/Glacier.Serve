@@ -32,6 +32,8 @@ TestResults/
 # Model weights
 *.gguf
 models/
+!src/Glacier.Serve/Models/
+!src/Glacier.Serve/Models/**
 
 # Logs
 *.log

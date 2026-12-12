@@ -18,7 +18,15 @@ public static class Program
 
         if (args.Length > 0 && args[0].Equals("--bdn", StringComparison.OrdinalIgnoreCase))
         {
-            BenchmarkRunner.Run<ParserBenchmarks>();
+            BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args[1..]);
+            return;
+        }
+
+        if (args.Length > 0 && (args[0].Equals("--job", StringComparison.OrdinalIgnoreCase) ||
+                                args[0].Equals("--filter", StringComparison.OrdinalIgnoreCase) ||
+                                args[0].Equals("-f", StringComparison.OrdinalIgnoreCase)))
+        {
+            BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
             return;
         }
 

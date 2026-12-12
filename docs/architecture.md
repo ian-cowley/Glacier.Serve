@@ -1,42 +1,66 @@
 # Glacier.Serve Architecture
 
-`Glacier.Serve` pairs a zero-allocation socket HTTP core (`GlacierServeApp`, `HttpSimdParser`, `RadixTreeRouter`) with an iteration-level LLM scheduler (`ContinuousBatchEngine`) backed by paged virtual KV memory (`PagedBlockPool`, `BlockTable`, `PagedAttentionKernel`).
+`Glacier.Serve` pairs a zero-allocation socket HTTP core (`GlacierServeApp`, `HttpSimdParser`, `RadixTreeRouter`) with two inference engines: `ModelRegistry` with `DynamicMicroBatcher` for generic tensor models, and `ContinuousBatchEngine` with paged KV memory (`PagedBlockPool`, `BlockTable`, `PagedAttentionKernel`) for LLMs.
 
 ## 1. Request & Inference Pipeline
 
 ```mermaid
+%%{init: {'theme': 'dark', 'themeVariables': { 'darkMode': true }}}%%
 flowchart TD
     Req["Raw Socket Stream"] --> Parser["HttpSimdParser\nVector256 / Span Request-Line & Header Scan"]
-    Parser --> Router["RadixTreeRouter\nParameterized UTF-8 Route Match"]
-    Router --> Handlers["Endpoints & Custom Routes\n(/v1/*, /api/*, /health, /metrics, /api/sleep/*, /api/bounce/*)"]
-    Handlers --> Engine["ContinuousBatchEngine\nPrefill Chunk + Decode Scheduler"]
+    Parser --> Router["RadixTreeRouter\nUTF-8 Prefix, Param & Suffix Match"]
 
-    subgraph Execution ["Iteration Tick"]
-        Engine --> Table["BlockTable & PagedBlockPool\n16-Token Pages + Prefix Hash LRU + COW"]
-        Table --> Runner["IPagedModelRunner\nCudaPagedTransformerRunner (FP16) or PagedTransformerRunner (CPU SIMD)"]
-        Runner --> Attn["PagedAttentionKernel + YaRN RoPE + Sampler"]
-    end
+    Router --> ModelApi["TF Serving v1 / KServe v2 REST & gRPC\n(/v1/models/*, /v2/*, GRPCInferenceService)"]
+    Router --> LlmApi["OpenAI & Ollama Endpoints\n(/v1/chat/completions, /api/chat, /health)"]
 
-    Attn --> Channel["System.Threading.Channels&lt;string&gt;"]
-    Channel --> Resp["HttpResponse Chunked SSE / NDJSON Writer"]
+    ModelApi --> Registry["ModelRegistry\nHot-Swap, Warmup & TrafficSplitPolicy"]
+    Registry --> Batcher["DynamicMicroBatcher\nFixed + Ragged Zero-Padding & Unbatching"]
+    Batcher --> Predictor["IModelPredictor\n(FP32..BYTES Tensors)"]
+
+    LlmApi --> Engine["ContinuousBatchEngine\nPrefill Chunk + Decode Scheduler"]
+    Engine --> Table["BlockTable & PagedBlockPool\n16-Token Pages + Prefix Hash LRU"]
+    Table --> Runner["IPagedModelRunner\nCUDA FP16 or CPU SIMD"]
+
+    style Req fill:#30363d,stroke:#8b949e,stroke-width:2px,color:#ffffff
+    style Parser fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
+    style Router fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
+    style ModelApi fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
+    style LlmApi fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
+    style Registry fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
+    style Batcher fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
+    style Predictor fill:#8957e5,stroke:#bc8cff,stroke-width:2px,color:#ffffff
+    style Engine fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
+    style Table fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
+    style Runner fill:#8957e5,stroke:#bc8cff,stroke-width:2px,color:#ffffff
 ```
 
 ## 2. Core Subsystems
 
 ### HTTP Core (`GlacierServeApp`, `HttpSimdParser`, `RadixTreeRouter`)
-- **`HttpSimdParser`** scans HTTP/1.1 request lines and headers in `ReadOnlySequence<byte>` / `Span<byte>` buffers from `System.IO.Pipelines`, using `stackalloc` and `ArrayPool<byte>` scratch slices cleanly.
-- **`RadixTreeRouter`** matches static and parameterized paths (`/api/sales/{region}`) in $O(k)$ path-length time without regex evaluation.
-- **`GlacierServeBuilder` Security Controls:** Terminates TLS 1.3 by default via `SslStream` (`allowLegacyTls12 = false`, `AllowRenegotiation = false`), enforces `MaxHeaderCount = 128` (`431`), rejects duplicate `Host`/`Authorization`/`x-api-key`/`Content-Length` or combined `Transfer-Encoding` + `Content-Length` smuggling headers (`400`), runs pre-body SHA-256 + `CryptographicOperations.FixedTimeEquals` Bearer verification (`401`) before reading any request body, enforces max concurrent connection limits (`503`) and header timeouts (`408`), and redacts `500` exception payloads unless `UseDetailedErrors(true)` is set.
-- **`ServeJsonContext`** provides source-generated `System.Text.Json` serialization across every HTTP request and response DTO for Native AOT deployment.
+- **`HttpSimdParser`** scans HTTP/1.1 request lines and headers in `ReadOnlySequence<byte>` buffers using `stackalloc` and `ArrayPool<byte>` scratch slices.
+- **`RadixTreeRouter`** matches static, parametric (`/v2/models/{name}/infer`), and suffix-action (`/v1/models/{name}:predict`) UTF-8 paths without regex evaluation.
+- **`GlacierServeBuilder` Security Controls:** `GlacierServeApp` negotiates TLS 1.3 via `SslStream`, enforces `MaxHeaderCount = 128` (`431`), and rejects `TE+CL` smuggling headers (`400`). It runs SHA-256 + `CryptographicOperations.FixedTimeEquals` Bearer checks (`401`) before reading any body, caps concurrent connections (`503`), and drops slow headers (`408`).
+- **`ServeJsonContext` & `ModelServeJsonContext`** compile source-generated `System.Text.Json` metadata for zero-reflection Native AOT serialization.
 
-### Paged KV Cache (`PagedBlockPool`, `BlockTable`, `PagedAttentionKernel`)
-- **`PagedBlockPool`** allocates an unmanaged arena partitioned into 16-token blocks (`DefaultBlockSize = 16`) aligned to 64 bytes (`CacheLineAlignment = 64`), supporting `Fp32`, `Fp16`, `Fp8`, `Q8_0`, and `Q4_0` precision. Free blocks sit in an $O(1)$ stack (`TryAllocateBlock`) alongside a token-hashed LRU prefix cache (`CachedPrefixBlocksCount`) and copy-on-write block forking (`TryForkBlock`) when shared prefixes diverge.
-- **`BlockTable`** maps logical token index $t$ to `(physicalBlockId, offsetInBlock)` (`t / BlockSize`, `t % BlockSize`).
-- **`CudaPagedTransformerRunner` & `PagedTransformerRunner`** execute transformer projections and YaRN RoPE rotations before storing keys/values into physical blocks. For detailed math on non-contiguous YaRN phase preservation, see [explanation/paged_yarn_rope_serving.md](explanation/paged_yarn_rope_serving.md).
+### Generic Model Registry & Lifecycle (`ModelRegistry`, `ModelWarmupRunner`, `TrafficSplitPolicy`)
+- **`ModelTensor`** stores `FP32`, `FP64`, `INT32`, `INT64`, `INT8`, `UINT8`, `BOOL`, and `BYTES` payloads in little-endian buffers with KServe raw byte packing.
+- **`ModelWarmupRunner`** transitions new versions from `Loading` through `WarmingUp` to `Ready` (or `Failed`), synthesizing inputs for `-1` dynamic dimensions when needed.
+- **`ModelRegistry`** tracks active in-flight leases per version with `Interlocked` counters. `PromoteVersion` swaps traffic atomically while `UnloadVersionAsync` drains active requests before calling `Dispose`.
+- **`TrafficSplitPolicy`** routes exact canary basis-point slices (`SelectRoute`) and dispatches background shadow passes without blocking primary responses, recording latency and max output divergence.
 
-### Continuous Iteration Batching (`ContinuousBatchEngine`)
-Each scheduler tick admits queued requests up to `MaxBatchSize`, steps chunked prompt prefill (`DefaultPrefillChunkSize = 128`) interleaved with single-token decode across active sequences, applies reasoning loop detection and token budgets in `Sampler`, optionally runs speculative prompt-lookup / MTP draft decoding when `ActiveBatchSize <= speculativeBatchThreshold`, and recycles `BlockTable` pages immediately on stop tokens, length limits, or client cancellation. When formatting OpenAI chat requests, `ContinuousBatchEngine` resolves `OpenAiToolCallHelper.DetectDialect(_tokenizer)` (`QwenXml`, `Gemma4`, `GenericJson`), groups consecutive `tool` turns into `tool_user`, disables system/tool sanitization when tools are present (`sanitizeSystemAndTools: !hasTools`), and auto-detects `<think>` or Gemma-4 `<|think|>` tokens.
+### Dynamic Micro-Batching (`DynamicMicroBatcher`)
+- **`DynamicMicroBatcher`** collects concurrent requests from a bounded `Channel<PendingRequest>` up to `MaxBatchSize` or `MaxBatchDelayMs` and partitions incompatible input signatures cleanly.
+- For ragged shapes, the batcher pads shorter slices with zeros, injects an `INT32` `{input}_lengths` tensor, dispatches the batch, and unbatches outputs back to each caller's `TaskCompletionSource`.
+
+### Protocol Handlers (`TensorFlowServingEndpoints`, `KServeEndpoints`, `KServeGrpcCodec`)
+- **`TensorFlowServingEndpoints`** handles `GET /v1/models/{name}`, `GET .../metadata`, and `POST ...:predict` for both `instances` and `inputs` schemas via `ModelTensorJsonCodec`.
+- **`KServeEndpoints`** serves `/v2/health/live`, `/v2/health/ready`, `/v2/models/{name}`, `/v2/models/{name}/ready`, and `/v2/models/{name}[/versions/{version}]/infer` for JSON and `Inference-Header-Content-Length` binary payloads.
+- **`KServeGrpcCodec` & `KServeGrpcEndpoints`** parse and write 5-byte `application/grpc` Protobuf frames for `ServerLive`, `ServerReady`, `ModelReady`, and `ModelInfer` without `Grpc.AspNetCore` or reflection.
+
+### Paged KV Cache & Continuous Batching (`ContinuousBatchEngine`)
+- **`PagedBlockPool` & `BlockTable`** partition unmanaged KV arenas into 16-token blocks (`DefaultBlockSize = 16`, `Fp32` through `Q4_0`) with hash-indexed prefix reuse and copy-on-write forking.
+- **`ContinuousBatchEngine`** interleaves chunked prefill (`DefaultPrefillChunkSize = 128`) with single-token decode, tool-call dialect formatting (`QwenXml`, `Gemma4`, `GenericJson`), and speculative draft steps. See [explanation/paged_yarn_rope_serving.md](explanation/paged_yarn_rope_serving.md) for YaRN RoPE math.
 
 ### Sleep Consolidation & Peer Bounce
-- **`AutonomousSleepDaemon` & `SleepMemoryService`:** Monitor idle gaps via `RecordActivity()`, queue dream candidates, run offline parameter expansion + GKD updates in `Glacier.Tune`, and index episodic context with `MemExEngine` and optional NPU semantic embeddings.
-- **`PeerBounceService` & `SandboxedProcessBounceVerifier`:** Route requests to a primary OpenAI endpoint, inspect fenced code blocks (`C#`, `HLSL`, `HTML/JS`, `Python`, `tool_call`, `FINAL_ANSWER`), run sandboxed verification (`Glacier.Agent.Sandbox` / `LocalProcessBounceVerifier`), and retry or escalate to an optional critic endpoint.
+- **`AutonomousSleepDaemon` & `SleepMemoryService`** monitor idle periods, queue dream candidates, and run offline GKD parameter updates via `Glacier.Tune` and `MemExEngine`.
+- **`PeerBounceService`** routes OpenAI chat requests through compiler and sandbox checks (`SandboxedProcessBounceVerifier`) and retries or escalates failures to a critic endpoint.
