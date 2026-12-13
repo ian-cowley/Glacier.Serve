@@ -64,7 +64,7 @@ Generates model completions for a multi-turn conversational message history.
 
 ### 2.2 Non-Streaming Response Contract
 
-When `stream: false`, the server responds with a complete JSON completion payload once generation terminates.
+When `stream: false`, the server responds with a complete JSON completion payload once generation stops.
 
 #### Response Headers:
 - `Content-Type: application/json`
@@ -143,6 +143,16 @@ A critical failure mode in naive LLM servers is leaking raw delimiter strings (e
 In `Glacier.Serve`:
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 sequenceDiagram
     participant Engine as ContinuousBatchEngine
     participant Sampler as Sampler
@@ -155,7 +165,7 @@ sequenceDiagram
     Engine->>Sampler: Sample next token ID
     Sampler-->>Engine: Token ID (e.g. 151645)
 
-    rect rgb(255, 235, 235)
+    rect rgb(30, 32, 40)
         Note over Engine: IsEosToken(token) Check
         alt Token is Stop Token (151645 / <|im_end|>)
             Note over Engine: Suppress Decode & Emission!

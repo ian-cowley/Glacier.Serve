@@ -7,18 +7,21 @@
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet](https://img.shields.io/nuget/v/Glacier.Serve.svg)](https://www.nuget.org/packages/Glacier.Serve/)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
+[![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-06b6d4.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Serve` is a Native AOT HTTP server and multi-protocol inference engine for .NET 10+. It pairs a SIMD HTTP/1.1 parser and radix router with continuous LLM batching. It also provides dynamic tensor micro-batching and KServe v2 / TensorFlow Serving v1 endpoints without Kestrel or Python sidecars.
+`Glacier.Serve` embeds an HTTP/1.1 inference server directly inside your `.NET 10` process, letting you serve GGUF language models and custom tensor predictors without Kestrel overhead or Python sidecars. You register models or point at a `.gguf` file and expose OpenAI, Ollama, TensorFlow Serving v1, and KServe v2 REST/gRPC endpoints from one compiled binary.
 
-## Install
+Under the hood, `HttpSimdParser` scans request lines and headers with `Vector256` intrinsics into a UTF-8 `RadixTreeRouter`, routing traffic to either `ModelRegistry` with `DynamicMicroBatcher` or `ContinuousBatchEngine` backed by 16-token paged KV blocks (`PagedBlockPool`). Everything compiles under `<IsAotCompatible>true</IsAotCompatible>` and `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>` with source-generated JSON (`ServeJsonContext`, `ModelServeJsonContext`).
+
+![Glacier.Serve Overview](assets/overview.jpg)
+
+## Quick Start
 
 ```powershell
 dotnet add package Glacier.Serve
 ```
 
-## Quick Start
-
-### Serve Generic Models (TF Serving v1, KServe v2 REST/Binary & gRPC)
+Serve a model over TF Serving v1 and KServe v2 REST/gRPC, or mount a local GGUF model for OpenAI and Ollama clients:
 
 ```csharp
 using Glacier.Serve.Inference.Http;
@@ -27,9 +30,7 @@ using Glacier.Serve.Server;
 
 await using var registry = new ModelRegistry();
 var meta = new ModelMetadata(
-    "linear",
-    "1",
-    "glacier",
+    "linear", "1", "glacier",
     [new ModelTensorSpec("x", ModelDataType.FP32, [-1, 2])],
     [new ModelTensorSpec("y", ModelDataType.FP32, [-1, 1])]);
 
@@ -46,8 +47,6 @@ app.MapModelServingEndpoints(registry);
 await app.StartAsync();
 ```
 
-### Serve GGUF LLMs (OpenAI & Ollama)
-
 ```csharp
 using Glacier.Serve.Inference.Batching;
 using Glacier.Serve.Inference.Http;
@@ -59,48 +58,36 @@ app.MapInference(engine, defaultModelName: "qwen2.5-7b-instruct");
 await app.StartAsync();
 ```
 
-## What You Can Do
+## Capabilities & Highlights
 
-- **Host multi-version models (`ModelRegistry`):** Load `IModelPredictor` versions, run `ModelWarmupRunner` checks before `Ready`, hot-swap via `PromoteVersion`, drain in-flight requests in `UnloadVersionAsync`, and split traffic with `TrafficSplitPolicy` canary and async shadow mirroring.
-- **Micro-batch fixed and ragged tensors (`DynamicMicroBatcher`):** Group concurrent requests up to `MaxBatchSize` or `MaxBatchDelayMs`, zero-pad ragged dimensions with `{name}_lengths` `INT32` metadata, and unbatch results back to each caller.
-- **Expose TensorFlow Serving v1 & KServe v2:** Serve `/v1/models/*` (`instances` and `inputs`), `/v2/health/*`, `/v2/models/*` (JSON and `Inference-Header-Content-Length` binary extension), and native `application/grpc` Protobuf frames via `KServeGrpcCodec`.
-- **Run continuous LLM batching (`ContinuousBatchEngine`):** Expose OpenAI (`/v1/*`) and Ollama (`/api/*`) APIs with paged KV memory (`Fp32` to `Q4_0`), prefix sharing, LoRA adapters, speculative decoding, and dialect-aware tool calling.
-- **Harden HTTP ingress (`GlacierServeBuilder`):** Configure TLS 1.3 (`UseTls`), pre-body Bearer authentication (`UseBearerAuth`), connection caps (`WithMaxConcurrentConnections`), header timeouts (`WithHeaderTimeout`), and DataFrame/tensor streaming.
+- **Multi-Version Model Registry (`ModelRegistry`):** Warm up versions before marking `Ready`, hot-swap via `PromoteVersion`, drain in-flight requests cleanly, and split canary or shadow traffic with `TrafficSplitPolicy` (`6.72 ns/op`, `0 B` alloc).
+- **Fixed & Ragged Micro-Batching (`DynamicMicroBatcher`):** Batch concurrent callers up to `MaxBatchSize` or `MaxBatchDelayMs`, zero-pad variable sequences with `{name}_lengths`, and unbatch results in `8.28 us/batch`.
+- **Standard Serving Protocols:** Expose `/v1/models/*` (TF Serving v1), `/v2/models/*` (KServe v2 JSON and binary extension), native `application/grpc` (`KServeGrpcCodec`, `473.4 ns` decode), OpenAI `/v1/*`, and Ollama `/api/*`.
+- **Hardened Ingress & Streaming:** Enforce TLS 1.3 (`UseTls`), pre-body Bearer checks (`UseBearerAuth`, `367.6 ns`, `0 B`), connection limits, slow-header timeouts, Polaris DataFrame/tensor streaming, and optional `SleepMemoryService` / `PeerBounceService`.
 
-## Platform & Compatibility
+## Go Deeper
 
-`Glacier.Serve` targets `.NET 10` (`net10.0`) with `IsAotCompatible=true`, `EnableTrimAnalyzer=true`, and source-generated JSON (`ServeJsonContext` and `ModelServeJsonContext`). GPU execution uses CUDA via `CudaPagedTransformerRunner` when present and falls back to CPU SIMD (`PagedTransformerRunner`).
+- [Getting Started Tutorial](docs/tutorials/01_getting_started.md) — First model server and sample demo in 5 minutes
+- [User Manual](docs/manual.md) — Server builder, `ModelRegistry`, `DynamicMicroBatcher`, TF Serving v1, KServe v2, and LLM endpoints
+- [Architecture](docs/architecture.md) — Ingress pipeline, micro-batching, protocol codecs, and paged KV memory
+- [Benchmarks](docs/benchmarks.md) — BenchmarkDotNet suites and Ryzen AI 9 HX 370 measurements
+- [PagedAttention & YaRN RoPE](docs/explanation/paged_yarn_rope_serving.md) · [OpenAI Wire Reference](docs/reference/chat_formatting_and_stop_tokens.md)
+- [Sample Demo](samples/Glacier.Serve.Demo/Program.cs) · [Changelog](CHANGELOG.md)
 
-## Benchmarks
+## Part of the Glacier Ecosystem
 
-Measured on physical hardware (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370`):
+`Glacier.Serve` sits at the serving boundary of the **[Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem)**, turning local inference engines, memory proxies, and analytics tables into production endpoints:
 
-| Operation | Latency / Mean | Throughput / Alloc | Notes |
-| :--- | ---: | ---: | :--- |
-| `TrafficSplitPolicy.SelectRoute` | `6.72 ns/op` | `148.7 M/s` (`0 B`) | Exact basis-point canary routing |
-| `KServeGrpcCodec` Decode Framed `[8x16 FP32]` | `473.4 ns/op` | `2.11 M/s` (`2,832 B`) | Pure C# AOT Protobuf wire parser |
-| `KServeGrpcCodec` Round-Trip `[8x16 FP32]` | `1.22 us/op` | `822k/s` (`6,784 B`) | Encode, frame, deframe, decode |
-| `ModelTensorJsonCodec` Parse+Write `[8x16 FP32]` | `10.62 us/op` | `94.2k/s` (`1,424 B`) | `JsonDocument` + `Utf8JsonWriter` |
-| `DynamicMicroBatcher` Fixed `[8x16]` | `10.30 us/batch` | `97.1k batches/s` | 8 concurrent callers, batched & unbatched |
-| `DynamicMicroBatcher` Ragged `[8x4..25]` | `8.28 us/batch` | `120.7k batches/s` | Zero-padding + `_lengths` + unbatching |
-| `HttpSimdParser.TryParseRequestLine` | `15.1 ns/op` | `66.11 M req/s` | SIMD line scan (`2M` iters) |
-| `HttpSimdParser.TryParseHeader` | `11.9 ns/op` | `83.92 M headers/s` | `Vector256` CTL check + OWS trim |
-| `RadixTreeRouter.TryMatch` | `143.5 ns/op` | `6.97 M matches/s` | Parameterized route, `StaticFirstBytes` |
-| `PagedAttentionKernel.ComputeAttention` | `116.94 us/step` | `8,551 steps/s` | 1,024-ctx GQA 32Q/8KV, AVX-512 |
+- [Glacier.Inference](https://github.com/ian-cowley/Glacier.Inference) — PagedAttention GGUF & MoE execution runtime powering `ContinuousBatchEngine`
+- [Glacier.Cli](https://github.com/ian-cowley/Glacier.Cli) — Global `glacier serve` and `glacier bounce` CLI wrapper
+- [Glacier.MemEx](https://github.com/ian-cowley/Glacier.MemEx) — Episodic memory & sleep consolidation endpoints (`/v1/sleep/*`)
+- [Glacier.Polaris](https://github.com/ian-cowley/Glacier.Polaris) — Arrow columnar DataFrames streamed via `WriteArrowIpcAsync`
 
-See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands and full tables.
+## Credits & Support
 
-## Documentation
+Created by **Ian Cowley** — **[Glacier Software](https://glaciersoftware.dev/)** · Developed with Antigravity (Google DeepMind) and Claude · [MIT License](LICENSE)
 
-- [User Manual](docs/manual.md) — Server builder, `ModelRegistry`, `DynamicMicroBatcher`, TF Serving v1, KServe v2 REST/gRPC, and LLM endpoints
-- [Architecture](docs/architecture.md) — Ingress pipeline, model lifecycle, micro-batching, protocol codecs, and paged KV caches
-- [Benchmarks](docs/benchmarks.md) — BenchmarkDotNet suites and measured workstation telemetry
-- [PagedAttention & YaRN RoPE](docs/explanation/paged_yarn_rope_serving.md) — Virtual block addressing and YaRN phase invariance
-- [OpenAI Wire Reference](docs/reference/chat_formatting_and_stop_tokens.md) — Endpoint schemas, stop tokens, and SSE chunks
-- [Changelog](CHANGELOG.md) — Release history (`v1.1.1` – `v1.10.0`)
-
-## License & Credits
-
-Licensed under the [MIT License](LICENSE).
-
-Developed by Ian Cowley, Antigravity (Google DeepMind) and Claude.
+- **Website & Docs:** [glaciersoftware.dev](https://glaciersoftware.dev/)
+- **All Repositories:** [github.com/ian-cowley](https://github.com/ian-cowley)
+- **GitHub Sponsors:** [github.com/sponsors/ian-cowley](https://github.com/sponsors/ian-cowley)
+- **Buy Me a Coffee:** [buymeacoffee.com/glaciersoftware](https://buymeacoffee.com/glaciersoftware)

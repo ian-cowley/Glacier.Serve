@@ -5,7 +5,16 @@
 ## 1. Request & Inference Pipeline
 
 ```mermaid
-%%{init: {'theme': 'dark', 'themeVariables': { 'darkMode': true }}}%%
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart TD
     Req["Raw Socket Stream"] --> Parser["HttpSimdParser\nVector256 / Span Request-Line & Header Scan"]
     Parser --> Router["RadixTreeRouter\nUTF-8 Prefix, Param & Suffix Match"]
@@ -21,17 +30,17 @@ flowchart TD
     Engine --> Table["BlockTable & PagedBlockPool\n16-Token Pages + Prefix Hash LRU"]
     Table --> Runner["IPagedModelRunner\nCUDA FP16 or CPU SIMD"]
 
-    style Req fill:#30363d,stroke:#8b949e,stroke-width:2px,color:#ffffff
-    style Parser fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style Router fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style ModelApi fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style LlmApi fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style Registry fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
-    style Batcher fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
-    style Predictor fill:#8957e5,stroke:#bc8cff,stroke-width:2px,color:#ffffff
-    style Engine fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style Table fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
-    style Runner fill:#8957e5,stroke:#bc8cff,stroke-width:2px,color:#ffffff
+    style Req fill:#131419,stroke:#8b93a3,stroke-width:1.5px,color:#e5e7eb
+    style Parser fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
+    style Router fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
+    style ModelApi fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
+    style LlmApi fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
+    style Registry fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
+    style Batcher fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
+    style Predictor fill:#131419,stroke:#0891b2,stroke-width:1.5px,color:#e5e7eb
+    style Engine fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
+    style Table fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
+    style Runner fill:#131419,stroke:#0891b2,stroke-width:1.5px,color:#e5e7eb
 ```
 
 ## 2. Core Subsystems
