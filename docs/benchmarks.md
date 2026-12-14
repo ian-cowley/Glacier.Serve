@@ -59,6 +59,18 @@ Measured in `Release` (`net10.0`, warmup + `GC.GetAllocatedBytesForCurrentThread
 | `GlacierServeApp` Loopback Pre-Body `401` | `POST` claiming `Content-Length: 1048576` rejected before body read (`200` conns) | `0.554 ms/conn` | `1,806 conns/s` | — |
 | `GlacierServeApp` Loopback `TE+CL` Smuggling `400` | `Transfer-Encoding: chunked` + `Content-Length` rejected (`200` conns) | `0.503 ms/conn` | `1,986 conns/s` | — |
 
+## OpenAI Multimodal Media Endpoints (Live Loopback, Release x64)
+
+Measured end-to-end over `127.0.0.1` via `GlacierServeApp` + `OpenAiMediaEndpointsTests` (`Release`, `.NET 10`, Ryzen AI 9 HX 370 + RTX 4060 CUDA + Radeon 890M HIP):
+
+| Endpoint | Model / Payload | Measured Latency | Throughput / Quality |
+| :--- | :--- | ---: | :--- |
+| `POST /v1/audio/speech` | Local `kitten-nano.safetensors` (`7.88s` 24 kHz WAV + raw PCM) | `856 ms` | **`9.19x` Real-Time** (`RTF = 0.109`, `378,044 B` WAV / `378,000 B` PCM) |
+| `POST /v1/embeddings` | Local `embeddinggemma-2-Q8_0.gguf` (`768d` text) | `173 ms` | Unit L2-normalized (`||v||_2 = 1.000`) |
+| `POST /v1/embeddings` | Local `embeddinggemma-2-Q8_0.gguf` + `mmproj` (`256d` mixed Text + 2x PNG + 24 kHz WAV batch) | End-to-end HTTP batch | `Cos(text_red, red_png) = 0.7395 > Cos(text_red, blue_png) = 0.6766` |
+| `GET /v1/media/capabilities` | `MediaStageOrchestrator.PlanForHardware()` | Live silicon probe | `DualGpuDisaggregated` (DiT=`Cuda` RTX 4060, VAE=`Hip` Radeon 890M) |
+| `LocalMediaToolSuite -> Serve` | All 4 `Glacier.Agent` tools (`speak_text`, `transcribe_audio`, `generate_image`, `embed_media`) | Full loopback round-trip | 4/4 tools verified over `SocketsHttpHandler` loopback proxy bypass |
+
 ## Optimization Notes
 
 - **`HttpSimdParser`:** Uses `span.IndexOf`, `span.IndexOfAny`, overlapping `Vector256`/`Vector128` CTL/OWS range checks, and unaligned integer comparisons for HTTP versions and verbs.

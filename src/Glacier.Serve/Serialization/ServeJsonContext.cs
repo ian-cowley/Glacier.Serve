@@ -1,6 +1,7 @@
 namespace Glacier.Serve.Serialization;
 
 using System.Collections.Generic;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Glacier.Serve.Inference.Batching;
 
@@ -295,6 +296,210 @@ public sealed class HarnessDiagnosticPayload
     [JsonPropertyName("error")] public string? Error { get; set; }
 }
 
+// =========================================================================
+// OpenAI-Compatible Multimodal Media DTOs (100% Native AOT Source-Generated)
+// =========================================================================
+
+public sealed class OpenAiSpeechRequest
+{
+    [JsonPropertyName("model")] public string? Model { get; set; }
+    [JsonPropertyName("input")] public string Input { get; set; } = string.Empty;
+    [JsonPropertyName("voice")] public string? Voice { get; set; }
+    [JsonPropertyName("speed")] public float? Speed { get; set; }
+    [JsonPropertyName("response_format")] public string? ResponseFormat { get; set; }
+    [JsonPropertyName("pitch_scale")] public float? PitchScale { get; set; }
+    [JsonPropertyName("energy_scale")] public float? EnergyScale { get; set; }
+}
+
+public sealed class OpenAiTranscriptionResponse
+{
+    [JsonPropertyName("text")] public string Text { get; set; } = string.Empty;
+}
+
+public sealed class OpenAiVerboseTranscriptionResponse
+{
+    [JsonPropertyName("task")] public string Task { get; set; } = "transcribe";
+    [JsonPropertyName("language")] public string? Language { get; set; }
+    [JsonPropertyName("duration")] public double? Duration { get; set; }
+    [JsonPropertyName("text")] public string Text { get; set; } = string.Empty;
+    [JsonPropertyName("segments")] public List<OpenAiTranscriptionSegmentDto>? Segments { get; set; }
+    [JsonPropertyName("words")] public List<OpenAiTranscriptionWordDto>? Words { get; set; }
+}
+
+public sealed class OpenAiTranscriptionSegmentDto
+{
+    [JsonPropertyName("id")] public int Id { get; set; }
+    [JsonPropertyName("start")] public double Start { get; set; }
+    [JsonPropertyName("end")] public double End { get; set; }
+    [JsonPropertyName("text")] public string Text { get; set; } = string.Empty;
+    [JsonPropertyName("confidence")] public float Confidence { get; set; } = 1.0f;
+}
+
+public sealed class OpenAiTranscriptionWordDto
+{
+    [JsonPropertyName("word")] public string Word { get; set; } = string.Empty;
+    [JsonPropertyName("start")] public double Start { get; set; }
+    [JsonPropertyName("end")] public double End { get; set; }
+    [JsonPropertyName("confidence")] public float Confidence { get; set; } = 1.0f;
+}
+
+public sealed class OpenAiImageGenerationRequest
+{
+    [JsonPropertyName("model")] public string? Model { get; set; }
+    [JsonPropertyName("prompt")] public string Prompt { get; set; } = string.Empty;
+    [JsonPropertyName("negative_prompt")] public string? NegativePrompt { get; set; }
+    [JsonPropertyName("size")] public string? Size { get; set; }
+    [JsonPropertyName("n")] public int? N { get; set; }
+    [JsonPropertyName("steps")] public int? Steps { get; set; }
+    [JsonPropertyName("cfg_scale")] public float? CfgScale { get; set; }
+    [JsonPropertyName("guidance_scale")] public float? GuidanceScale { get; set; }
+    [JsonPropertyName("seed")] public int? Seed { get; set; }
+    [JsonPropertyName("solver")] public string? Solver { get; set; }
+    [JsonPropertyName("guidance_mode")] public string? GuidanceMode { get; set; }
+    [JsonPropertyName("response_format")] public string? ResponseFormat { get; set; }
+}
+
+public sealed class OpenAiImageGenerationResponse
+{
+    [JsonPropertyName("created")] public long Created { get; set; }
+    [JsonPropertyName("data")] public List<OpenAiImageDataDto> Data { get; set; } = [];
+}
+
+public sealed class OpenAiImageDataDto
+{
+    [JsonPropertyName("b64_json")] public string? B64Json { get; set; }
+    [JsonPropertyName("format")] public string? Format { get; set; }
+    [JsonPropertyName("width")] public int? Width { get; set; }
+    [JsonPropertyName("height")] public int? Height { get; set; }
+    [JsonPropertyName("revised_prompt")] public string? RevisedPrompt { get; set; }
+}
+
+public sealed class OpenAiVideoGenerationRequest
+{
+    [JsonPropertyName("model")] public string? Model { get; set; }
+    [JsonPropertyName("prompt")] public string Prompt { get; set; } = string.Empty;
+    [JsonPropertyName("negative_prompt")] public string? NegativePrompt { get; set; }
+    [JsonPropertyName("width")] public int? Width { get; set; }
+    [JsonPropertyName("height")] public int? Height { get; set; }
+    [JsonPropertyName("num_frames")] public int? NumFrames { get; set; }
+    [JsonPropertyName("fps")] public int? Fps { get; set; }
+    [JsonPropertyName("steps")] public int? Steps { get; set; }
+    [JsonPropertyName("cfg_scale")] public float? CfgScale { get; set; }
+    [JsonPropertyName("seed")] public int? Seed { get; set; }
+    [JsonPropertyName("solver")] public string? Solver { get; set; }
+    [JsonPropertyName("guidance_mode")] public string? GuidanceMode { get; set; }
+    [JsonPropertyName("motion")] public string? Motion { get; set; }
+    [JsonPropertyName("format")] public string? Format { get; set; }
+    [JsonPropertyName("first_frame_b64")] public string? FirstFrameB64 { get; set; }
+    [JsonPropertyName("last_frame_b64")] public string? LastFrameB64 { get; set; }
+    [JsonPropertyName("strength")] public float? Strength { get; set; }
+    [JsonPropertyName("response_format")] public string? ResponseFormat { get; set; }
+}
+
+public sealed class OpenAiVideoGenerationResponse
+{
+    [JsonPropertyName("created")] public long Created { get; set; }
+    [JsonPropertyName("format")] public string Format { get; set; } = "apng";
+    [JsonPropertyName("mime_type")] public string MimeType { get; set; } = "image/apng";
+    [JsonPropertyName("width")] public int Width { get; set; }
+    [JsonPropertyName("height")] public int Height { get; set; }
+    [JsonPropertyName("num_frames")] public int NumFrames { get; set; }
+    [JsonPropertyName("fps")] public int Fps { get; set; }
+    [JsonPropertyName("elapsed_ms")] public long ElapsedMs { get; set; }
+    [JsonPropertyName("b64_json")] public string B64Json { get; set; } = string.Empty;
+}
+
+public sealed class OpenAiEmbeddingRequest
+{
+    [JsonPropertyName("model")] public string? Model { get; set; }
+    [JsonPropertyName("input")] public JsonElement? Input { get; set; }
+    [JsonPropertyName("image")] public string? Image { get; set; }
+    [JsonPropertyName("audio")] public string? Audio { get; set; }
+    [JsonPropertyName("dimensions")] public int? Dimensions { get; set; }
+    [JsonPropertyName("encoding_format")] public string? EncodingFormat { get; set; }
+}
+
+public sealed class OpenAiEmbeddingResponse
+{
+    [JsonPropertyName("object")] public string Object { get; set; } = "list";
+    [JsonPropertyName("model")] public string Model { get; set; } = string.Empty;
+    [JsonPropertyName("data")] public List<OpenAiEmbeddingDataDto> Data { get; set; } = [];
+    [JsonPropertyName("usage")] public OpenAiEmbeddingUsageDto Usage { get; set; } = new();
+}
+
+public sealed class OpenAiEmbeddingDataDto
+{
+    [JsonPropertyName("object")] public string Object { get; set; } = "embedding";
+    [JsonPropertyName("index")] public int Index { get; set; }
+    [JsonPropertyName("embedding")] public float[] Embedding { get; set; } = [];
+    [JsonPropertyName("modality")] public string? Modality { get; set; }
+}
+
+public sealed class OpenAiEmbeddingUsageDto
+{
+    [JsonPropertyName("prompt_tokens")] public int PromptTokens { get; set; }
+    [JsonPropertyName("total_tokens")] public int TotalTokens { get; set; }
+}
+
+public sealed class MediaCapabilitiesResponse
+{
+    [JsonPropertyName("topology")] public string Topology { get; set; } = string.Empty;
+    [JsonPropertyName("dit_device")] public string DitDevice { get; set; } = string.Empty;
+    [JsonPropertyName("vae_device")] public string VaeDevice { get; set; } = string.Empty;
+    [JsonPropertyName("text_encoder_device")] public string TextEncoderDevice { get; set; } = string.Empty;
+    [JsonPropertyName("supports_concurrent_stage_overlap")] public bool SupportsConcurrentStageOverlap { get; set; }
+    [JsonPropertyName("requires_dit_eviction_before_vae")] public bool RequiresDitEvictionBeforeVae { get; set; }
+    [JsonPropertyName("recommend_async_block_streaming")] public bool RecommendAsyncBlockStreaming { get; set; }
+    [JsonPropertyName("rationale")] public string Rationale { get; set; } = string.Empty;
+    [JsonPropertyName("primary_gpu")] public MediaDeviceCapabilityDto? PrimaryGpu { get; set; }
+    [JsonPropertyName("secondary_gpu")] public MediaDeviceCapabilityDto? SecondaryGpu { get; set; }
+    [JsonPropertyName("engines")] public MediaLoadedEnginesDto Engines { get; set; } = new();
+}
+
+public sealed class MediaDeviceCapabilityDto
+{
+    [JsonPropertyName("backend")] public string Backend { get; set; } = string.Empty;
+    [JsonPropertyName("device_name")] public string DeviceName { get; set; } = string.Empty;
+    [JsonPropertyName("arch")] public string Arch { get; set; } = string.Empty;
+    [JsonPropertyName("total_vram_bytes")] public ulong TotalVramBytes { get; set; }
+    [JsonPropertyName("safe_available_bytes")] public ulong SafeAvailableBytes { get; set; }
+    [JsonPropertyName("is_integrated_apu")] public bool IsIntegratedApu { get; set; }
+    [JsonPropertyName("wmma_available")] public bool WmmaAvailable { get; set; }
+    [JsonPropertyName("mma_q8_available")] public bool MmaQ8Available { get; set; }
+    [JsonPropertyName("warp_size")] public int WarpSize { get; set; }
+}
+
+public sealed class MediaLoadedEnginesDto
+{
+    [JsonPropertyName("tts_loaded")] public bool TtsLoaded { get; set; }
+    [JsonPropertyName("tts_model")] public string? TtsModel { get; set; }
+    [JsonPropertyName("tts_backend")] public string? TtsBackend { get; set; }
+    [JsonPropertyName("tts_neural")] public bool TtsNeural { get; set; }
+    [JsonPropertyName("tts_sample_rate")] public int? TtsSampleRate { get; set; }
+    [JsonPropertyName("tts_voices")] public List<string>? TtsVoices { get; set; }
+
+    [JsonPropertyName("stt_loaded")] public bool SttLoaded { get; set; }
+    [JsonPropertyName("stt_model")] public string? SttModel { get; set; }
+    [JsonPropertyName("stt_backend")] public string? SttBackend { get; set; }
+    [JsonPropertyName("stt_local")] public bool SttLocal { get; set; }
+
+    [JsonPropertyName("image_loaded")] public bool ImageLoaded { get; set; }
+    [JsonPropertyName("image_model")] public string? ImageModel { get; set; }
+    [JsonPropertyName("image_backend")] public string? ImageBackend { get; set; }
+
+    [JsonPropertyName("video_loaded")] public bool VideoLoaded { get; set; }
+    [JsonPropertyName("video_model")] public string? VideoModel { get; set; }
+    [JsonPropertyName("video_backend")] public string? VideoBackend { get; set; }
+
+    [JsonPropertyName("embeddings_loaded")] public bool EmbeddingsLoaded { get; set; }
+    [JsonPropertyName("embeddings_model")] public string? EmbeddingsModel { get; set; }
+    [JsonPropertyName("embeddings_backend")] public string? EmbeddingsBackend { get; set; }
+    [JsonPropertyName("embeddings_dimensions")] public int? EmbeddingsDimensions { get; set; }
+    [JsonPropertyName("embeddings_supports_images")] public bool EmbeddingsSupportsImages { get; set; }
+    [JsonPropertyName("embeddings_supports_audio")] public bool EmbeddingsSupportsAudio { get; set; }
+    [JsonPropertyName("embeddings_supported_dimensions")] public List<int>? EmbeddingsSupportedDimensions { get; set; }
+}
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     PropertyNameCaseInsensitive = true,
@@ -337,6 +542,29 @@ public sealed class HarnessDiagnosticPayload
 [JsonSerializable(typeof(ChatChunkChoice))]
 [JsonSerializable(typeof(ChatChunkDelta))]
 [JsonSerializable(typeof(HarnessDiagnosticPayload))]
+[JsonSerializable(typeof(OpenAiSpeechRequest))]
+[JsonSerializable(typeof(OpenAiTranscriptionResponse))]
+[JsonSerializable(typeof(OpenAiVerboseTranscriptionResponse))]
+[JsonSerializable(typeof(OpenAiTranscriptionSegmentDto))]
+[JsonSerializable(typeof(List<OpenAiTranscriptionSegmentDto>))]
+[JsonSerializable(typeof(OpenAiTranscriptionWordDto))]
+[JsonSerializable(typeof(List<OpenAiTranscriptionWordDto>))]
+[JsonSerializable(typeof(OpenAiImageGenerationRequest))]
+[JsonSerializable(typeof(OpenAiImageGenerationResponse))]
+[JsonSerializable(typeof(OpenAiImageDataDto))]
+[JsonSerializable(typeof(List<OpenAiImageDataDto>))]
+[JsonSerializable(typeof(OpenAiVideoGenerationRequest))]
+[JsonSerializable(typeof(OpenAiVideoGenerationResponse))]
+[JsonSerializable(typeof(OpenAiEmbeddingRequest))]
+[JsonSerializable(typeof(OpenAiEmbeddingResponse))]
+[JsonSerializable(typeof(OpenAiEmbeddingDataDto))]
+[JsonSerializable(typeof(List<OpenAiEmbeddingDataDto>))]
+[JsonSerializable(typeof(OpenAiEmbeddingUsageDto))]
+[JsonSerializable(typeof(MediaCapabilitiesResponse))]
+[JsonSerializable(typeof(MediaDeviceCapabilityDto))]
+[JsonSerializable(typeof(MediaLoadedEnginesDto))]
+[JsonSerializable(typeof(List<int>))]
+[JsonSerializable(typeof(float[]))]
 public partial class ServeJsonContext : JsonSerializerContext
 {
 }
