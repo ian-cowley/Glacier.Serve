@@ -1,6 +1,6 @@
 # Glacier.Serve Architecture
 
-`Glacier.Serve` pairs a zero-allocation socket HTTP core (`GlacierServeApp`, `HttpSimdParser`, `RadixTreeRouter`) with two inference engines: `ModelRegistry` with `DynamicMicroBatcher` for generic tensor models, and `ContinuousBatchEngine` with paged KV memory (`PagedBlockPool`, `BlockTable`, `PagedAttentionKernel`) for LLMs.
+`Glacier.Serve` pairs a zero-allocation socket HTTP core (`GlacierServeApp`, `HttpSimdParser`, `RadixTreeRouter`) with three serving subsystems: `ModelRegistry` with `DynamicMicroBatcher` for generic tensor models, `ContinuousBatchEngine` with paged KV memory (`PagedBlockPool`, `BlockTable`, `PagedAttentionKernel`) for LLMs, and `OpenAiMediaService` with `OpenAiMediaEndpoints` for multimodal speech, image, video, and embedding pipelines.
 
 ## 1. Request & Inference Pipeline
 
@@ -21,6 +21,7 @@ flowchart TD
 
     Router --> ModelApi["TF Serving v1 / KServe v2 REST & gRPC\n(/v1/models/*, /v2/*, GRPCInferenceService)"]
     Router --> LlmApi["OpenAI & Ollama Endpoints\n(/v1/chat/completions, /api/chat, /health)"]
+    Router --> MediaApi["OpenAI Multimodal Endpoints\n(/v1/audio/*, /v1/images/*, /v1/videos/*, /v1/embeddings)"]
 
     ModelApi --> Registry["ModelRegistry\nHot-Swap, Warmup & TrafficSplitPolicy"]
     Registry --> Batcher["DynamicMicroBatcher\nFixed + Ragged Zero-Padding & Unbatching"]
@@ -30,17 +31,23 @@ flowchart TD
     Engine --> Table["BlockTable & PagedBlockPool\n16-Token Pages + Prefix Hash LRU"]
     Table --> Runner["IPagedModelRunner\nCUDA FP16 or CPU SIMD"]
 
+    MediaApi --> MediaSvc["OpenAiMediaService\nPer-Modality Locks & Format Codecs"]
+    MediaSvc --> MediaEng["Glacier.Media & EmbeddingGemma2\nTTS, STT, FLUX/Wan, Multimodal Embed"]
+
     style Req fill:#131419,stroke:#8b93a3,stroke-width:1.5px,color:#e5e7eb
     style Parser fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
     style Router fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
     style ModelApi fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
     style LlmApi fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
+    style MediaApi fill:#181a20,stroke:#06b6d4,stroke-width:1.5px,color:#e5e7eb
     style Registry fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
     style Batcher fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
     style Predictor fill:#131419,stroke:#0891b2,stroke-width:1.5px,color:#e5e7eb
     style Engine fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
     style Table fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
     style Runner fill:#131419,stroke:#0891b2,stroke-width:1.5px,color:#e5e7eb
+    style MediaSvc fill:#1e2028,stroke:#22d3ee,stroke-width:1.5px,color:#e5e7eb
+    style MediaEng fill:#131419,stroke:#0891b2,stroke-width:1.5px,color:#e5e7eb
 ```
 
 ## 2. Core Subsystems
@@ -73,3 +80,8 @@ flowchart TD
 ### Sleep Consolidation & Peer Bounce
 - **`AutonomousSleepDaemon` & `SleepMemoryService`** monitor idle periods, queue dream candidates, and run offline GKD parameter updates via `Glacier.Tune` and `MemExEngine`.
 - **`PeerBounceService`** routes OpenAI chat requests through compiler and sandbox checks (`SandboxedProcessBounceVerifier`) and retries or escalates failures to a critic endpoint.
+
+### Multimodal Media Serving (`OpenAiMediaService` & `OpenAiMediaEndpoints`)
+- **Acyclic Boundary:** `Glacier.Serve` references `Glacier.Media`, which depends only on `Glacier.Inference`. Every media request and response DTO is source-generated in `ServeJsonContext` with zero reflection.
+- **Per-Modality Concurrency Isolation:** `OpenAiMediaService` maintains independent `SemaphoreSlim` gates for TTS, STT, image generation, video generation, and embeddings so speech synthesis and multimodal embeddings execute in parallel without racing GPU/scratch state inside any single engine.
+- **Binary-Safe Ingestion & Hardware Capabilities:** `OpenAiMediaEndpoints` parses `multipart/form-data` directly over `ReadOnlyMemory<byte>` spans without string-corrupting binary uploads, resamples incoming WAV/PCM to 16 kHz mono via `MediaRagInterop`, and exposes live `MediaStageOrchestrator` CUDA/HIP/CPU topology and VRAM headroom on `GET /v1/media/capabilities`. Unloaded modalities fail fast with HTTP `503 Service Unavailable`.

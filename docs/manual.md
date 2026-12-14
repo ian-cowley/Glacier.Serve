@@ -150,7 +150,49 @@ app.MapInference(engine, defaultModelName: "qwen2.5-7b-instruct");
 
 ---
 
-## 6. Episodic Sleep Consolidation & Peer Bounce
+## 6. OpenAI-Compatible Multimodal Media Endpoints (`OpenAiMediaService`)
+
+Attach any combination of TTS, STT, FLUX image generation, Wan video generation, and multimodal `EmbeddingGemma2Model` engines to `GlacierServeApp` via `MapOpenAiMediaEndpoints`:
+
+```csharp
+using Glacier.Inference.Embedding;
+using Glacier.Media.Audio;
+using Glacier.Media.Audio.Kitten;
+using Glacier.Serve.Inference.Http;
+using Glacier.Serve.Server;
+
+using var embedModel = EmbeddingGemma2Model.Load("models/embeddinggemma-2-Q8_0.gguf");
+embedModel.AttachMultimodalProjector("models/mmproj-embeddinggemma-2-Q8_0.gguf");
+
+using var mediaService = new OpenAiMediaService(new OpenAiMediaServiceOptions
+{
+    SpeechSynthesizer = KittenTtsEngine.CreateDefault(),
+    SpeechRecognizer = WhisperEngine.OpenLocal("models/whisper-tiny.gguf"),
+    EmbeddingModel = embedModel,
+    OwnsEmbeddingModel = false
+});
+
+using var app = GlacierServeApp.CreateBuilder().UseHost("127.0.0.1").UsePort(5055).Build();
+app.MapOpenAiMediaEndpoints(mediaService);
+await app.StartAsync();
+```
+
+`MapOpenAiMediaEndpoints` exposes six routes (returning `503 Service Unavailable` for any modality not loaded in `OpenAiMediaServiceOptions`):
+
+| Route | Request Inputs | Output Formats |
+| :--- | :--- | :--- |
+| `POST /v1/audio/speech` | JSON `model`, `input`, `voice`, `speed`, `pitch_scale`, `energy_scale`, `response_format` | `wav` (`audio/wav`, 16-bit PCM) or `pcm` (raw 16-bit signed LE) |
+| `POST /v1/audio/transcriptions` | `multipart/form-data` (`file`, `language`, `response_format`) or raw `audio/wav` / `audio/pcm` body | `json`, `verbose_json`, `text`, `srt`, `vtt` |
+| `POST /v1/images/generations` | JSON `prompt`, `negative_prompt`, `size`, `n` (`1..4`), `steps`, `cfg_scale`, `solver`, `guidance_mode`, `response_format` | `b64_json` (OpenAI JSON), raw `png` (`image/png`), or lossless `qoi` (`image/qoi`) |
+| `POST /v1/videos/generations` | JSON `prompt`, `width`, `height`, `num_frames`, `fps`, `steps`, `cfg_scale`, `solver`, `guidance_mode`, `format`, optional `first_frame_b64`/`last_frame_b64` | `gif`, `apng`, `avi` (MJPEG), `y4m` as JSON `b64_json` or `response_format: "binary"` |
+| `POST /v1/embeddings` | String, `data:image/*;base64,...` / `data:audio/*;base64,...` URI, typed object, or mixed array + optional Matryoshka `dimensions` (`768\|512\|256\|128`) | OpenAI `list` JSON with L2-normalized vectors and per-item `modality` |
+| `GET /v1/media/capabilities` | None | JSON topology (`DualGpuDisaggregated`, `SingleGpuWddmManaged`, `CpuOnly`), GPU VRAM headroom, and loaded engine inventory |
+
+`Glacier.Agent.Tools.LocalMediaToolSuite` talks directly to these routes over loopback with automatic HTTP proxy bypass for `127.0.0.1`, `localhost`, and `[::1]`.
+
+---
+
+## 7. Episodic Sleep Consolidation & Peer Bounce
 
 Attach wake/sleep consolidation to `ContinuousBatchEngine` and map HTTP triggers:
 
@@ -175,7 +217,7 @@ For compiler-verified retries, wire `PeerBounceService` with `app.MapPeerBounce(
 
 ---
 
-## 7. Streaming DataFrames, Tensors, & Diagnostics
+## 8. Streaming DataFrames, Tensors, & Diagnostics
 
 ```csharp
 await ctx.Response.WriteArrowIpcAsync(dataFrame);

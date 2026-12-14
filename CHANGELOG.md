@@ -2,6 +2,18 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.11.0 (2026-12-14)
+
+- **Native AOT OpenAI Multimodal Endpoints (`OpenAiMediaService` & `OpenAiMediaEndpoints`):**
+  - Added `MapOpenAiMediaEndpoints(this GlacierServeApp app, OpenAiMediaService service)` with zero-reflection `ServeJsonContext` source-generated DTOs and per-modality serialization locks.
+  - `POST /v1/audio/speech`: Synthesizes 24 kHz 16-bit WAV or raw 16-bit PCM via any `ISpeechSynthesizer` (`KittenTtsEngine` measured at `9.19x` real-time / `RTF = 0.109` on local `kitten-nano.safetensors`, `KokoroTtsEngine`, or `ProceduralFormantTtsEngine`).
+  - `POST /v1/audio/transcriptions`: Pure-C# binary-safe `multipart/form-data` parser plus raw WAV/PCM ingestion with automatic 16 kHz mono resampling via `MediaRagInterop`, returning `json`, `verbose_json`, `text`, `srt`, or `vtt` from any `ISpeechRecognizer`.
+  - `POST /v1/images/generations`: Supports `DiffusionGgufPipeline` or pluggable providers with `size`, `n`, `steps`, `cfg_scale`, `solver`, `guidance_mode`, and `b64_json`, raw `image/png`, or lossless `image/qoi` responses.
+  - `POST /v1/videos/generations`: Supports `VideoGenerationPipeline` (T2V, I2V via `first_frame_b64`, FLF2V via `first_frame_b64` + `last_frame_b64`) or pluggable generators exporting `gif`, `apng`, `avi` (MJPEG), or `y4m`.
+  - `POST /v1/embeddings`: Encodes text, `data:image/*;base64,...` / `data:audio/*;base64,...` URIs, multimodal objects, and mixed batch arrays via `EmbeddingGemma2Model` with Matryoshka dimensionality (`768 | 512 | 256 | 128`).
+  - `GET /v1/media/capabilities`: Reports `MediaStageOrchestrator` silicon topology (`DualGpuDisaggregated`, `SingleGpuWddmManaged`, `CpuOnly`), VRAM headroom, and loaded engine inventory.
+- **Dependency & CI Alignment:** Added conditional `Glacier.Media` (`1.2.0`) reference, aligned `Glacier.Inference` (`1.15.0`), `Glacier.Rag` (`1.6.0`), and `Glacier.Agent` (`1.11.0`), and enabled `pull_request` build/test validation in `.github/workflows/publish-nuget.yml`.
+
 ## v1.10.0 (2026-12-12)
 
 - **Generic Model Registry & Lifecycle (`Glacier.Serve.Models`):**
