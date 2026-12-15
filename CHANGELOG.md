@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.11.1 (2026-12-15)
+
+- Aligned `Glacier.Formats` (`2.0.0`) and `Glacier.Tensor` (`2.0.0`) package dependencies.
+
 ## v1.11.0 (2026-12-14)
 
 - **Native AOT OpenAI Multimodal Endpoints (`OpenAiMediaService` & `OpenAiMediaEndpoints`):**
