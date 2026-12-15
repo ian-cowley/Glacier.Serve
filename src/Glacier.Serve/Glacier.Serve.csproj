@@ -12,7 +12,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Serve</PackageId>
-    <Version>1.11.0</Version>
+    <Version>1.11.1</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Ultra-low-latency, Native AOT web and ML/LLM inference microservices engine for .NET 10. Features PagedAttention, Continuous Iteration Batching, DynamicMicroBatcher (fixed + ragged), ModelRegistry (hot-swap, warmup, canary/shadow), TF Serving v1 &amp; KServe v2 REST/Binary/gRPC, SIMD HTTP delimiter scanning, zero-allocation Radix Tree routing, and Arrow/Polaris/Tensor streaming.</Description>
@@ -22,7 +22,7 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>http;web;api;vllm;ollama;kserve;tf-serving;grpc;micro-batching;model-registry;canary;paged-attention;continuous-batching;llm;inference;simd;radix-tree;arrow-ipc;storage;net10;aot;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.11.0: Added Native AOT OpenAI-compatible multimodal endpoints (OpenAiMediaService + MapOpenAiMediaEndpoints) for /v1/audio/speech (WAV/PCM), /v1/audio/transcriptions (multipart &amp; raw WAV/PCM, json/verbose_json/text/srt/vtt), /v1/images/generations (b64_json/png/qoi), /v1/videos/generations (gif/apng/avi/y4m + I2V/FLF2V), multimodal /v1/embeddings (text/image/audio + Matryoshka), and /v1/media/capabilities; aligned Glacier.Inference 1.15.0, Glacier.Media 1.2.0, Glacier.Rag 1.6.0, and Glacier.Agent 1.11.0.</PackageReleaseNotes>
+    <PackageReleaseNotes>v1.11.1: Aligned Glacier.Formats 2.0.0 and Glacier.Tensor 2.0.0 package dependencies.</PackageReleaseNotes>
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
