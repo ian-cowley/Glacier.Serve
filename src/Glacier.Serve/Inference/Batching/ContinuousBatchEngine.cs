@@ -517,7 +517,18 @@ public sealed class ContinuousBatchEngine : IDisposable
         if (repPenalty <= 0f || float.IsNaN(repPenalty))
             throw new ArgumentOutOfRangeException(nameof(request), repPenalty, "RepetitionPenalty must be greater than zero.");
 
-        int configuredBudget = request.GetEffectiveReasoningBudget(_defaultMaxReasoningTokens);
+        if (!ReasoningBudgetPolicy.TryParseReasoningEffort(request.EffectiveReasoningEffort, out ReasoningEffortMode effortMode))
+        {
+            throw new ArgumentException(
+                $"Unsupported reasoning_effort '{request.EffectiveReasoningEffort}'. Valid values: off, low, medium, high, draft.",
+                nameof(request));
+        }
+
+        bool? effectiveEnableThinking = ReasoningBudgetPolicy.ResolveEffectiveEnableThinking(request.EffectiveEnableThinking, effortMode);
+
+        int configuredBudget = (!request.HasExplicitReasoningBudget && effortMode == ReasoningEffortMode.Draft && effectiveEnableThinking != false)
+            ? ReasoningBudgetPolicy.AutoBudgetSentinel
+            : request.GetEffectiveReasoningBudget(_defaultMaxReasoningTokens);
         if (configuredBudget < ReasoningBudgetPolicy.AutoBudgetSentinel)
         {
             throw new ArgumentOutOfRangeException(
@@ -542,7 +553,7 @@ public sealed class ContinuousBatchEngine : IDisposable
                     }
                 }
                 var consolidated = await sleepMemory.ConsolidateMessagesAsync(request.Messages, ct).ConfigureAwait(false);
-                promptText = FormatMessages(consolidated, request.EffectiveEnableThinking);
+                promptText = FormatMessages(consolidated, effectiveEnableThinking, effortMode);
             }
             else
             {
@@ -552,7 +563,7 @@ public sealed class ContinuousBatchEngine : IDisposable
         }
         else
         {
-            promptText = FormatPrompt(request);
+            promptText = FormatPrompt(request, effectiveEnableThinking, effortMode);
         }
 
         int[] promptTokens = _tokenizer.Encode(promptText);
@@ -626,7 +637,7 @@ public sealed class ContinuousBatchEngine : IDisposable
             if (_tokenizer.TryGetTokenId("</think>", out int endThinkId))
                 state.SamplingOptions.EndThinkTokenId = endThinkId;
 
-            int resolvedBudget = (!request.HasExplicitReasoningBudget && request.EffectiveEnableThinking == false)
+            int resolvedBudget = (!request.HasExplicitReasoningBudget && effectiveEnableThinking == false)
                 ? 0
                 : ReasoningBudgetPolicy.ResolveBudget(configuredBudget, effectiveMaxNewTokens);
             state.SamplingOptions.MaxReasoningTokens = resolvedBudget;
@@ -2002,7 +2013,7 @@ public sealed class ContinuousBatchEngine : IDisposable
         return _tokenizer.IsStopToken(token);
     }
 
-    private string FormatPrompt(InferenceRequest req)
+    private string FormatPrompt(InferenceRequest req, bool? effectiveEnableThinking, ReasoningEffortMode effortMode)
     {
         if (req.Messages != null && req.Messages.Count > 0)
         {
@@ -2056,13 +2067,17 @@ public sealed class ContinuousBatchEngine : IDisposable
                 list = OpenAiToolCallHelper.InjectToolsIntoMessages(list, toolSys);
             }
             bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _) || _tokenizer.TryGetTokenId("<|think|>", out _);
-            bool thinking = req.EffectiveEnableThinking ?? hasThinkToken;
+            bool thinking = effectiveEnableThinking ?? hasThinkToken;
+            if (effortMode == ReasoningEffortMode.Draft && thinking)
+            {
+                list = ReasoningBudgetPolicy.ApplyReasoningEffortToMessages(list, effortMode);
+            }
             return _tokenizer.FormatConversation(list, thinkingMode: thinking, sanitizeSystemAndTools: !hasTools);
         }
         return req.Prompt ?? string.Empty;
     }
 
-    private string FormatMessages(IReadOnlyList<ChatMessage> messages, bool? effectiveEnableThinking)
+    private string FormatMessages(IReadOnlyList<ChatMessage> messages, bool? effectiveEnableThinking, ReasoningEffortMode effortMode)
     {
         var list = new List<(string Role, string Content)>(messages.Count);
         foreach (var m in messages)
@@ -2071,6 +2086,10 @@ public sealed class ContinuousBatchEngine : IDisposable
         }
         bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _);
         bool thinking = effectiveEnableThinking ?? hasThinkToken;
+        if (effortMode == ReasoningEffortMode.Draft && thinking)
+        {
+            list = ReasoningBudgetPolicy.ApplyReasoningEffortToMessages(list, effortMode);
+        }
         return _tokenizer.FormatConversation(list, thinkingMode: thinking);
     }
 

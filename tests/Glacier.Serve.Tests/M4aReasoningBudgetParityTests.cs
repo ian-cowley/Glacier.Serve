@@ -693,6 +693,102 @@ public sealed class M4aReasoningBudgetParityTests
             .ToList();
     }
 
+    [Theory]
+    [InlineData("draft")]
+    [InlineData("concise")]
+    [InlineData("off")]
+    [InlineData("low")]
+    public void InferenceRequest_AotDeserialization_SupportsReasoningEffortAndOverride(string effort)
+    {
+        string json = $$"""
+        {
+          "model": "qwen4-35b-a3b",
+          "messages": [{"role": "user", "content": "hi"}],
+          "reasoning_effort": "high",
+          "chat_template_kwargs": {"reasoning_effort": "{{effort}}"}
+        }
+        """;
+
+        var req = JsonSerializer.Deserialize(json, ServeJsonContext.Default.InferenceRequest);
+        Assert.NotNull(req);
+        Assert.Equal("high", req!.ReasoningEffort);
+        Assert.NotNull(req.ChatTemplateKwargs);
+        Assert.Equal(effort, req.ChatTemplateKwargs!.ReasoningEffort);
+        Assert.Equal(effort, req.EffectiveReasoningEffort);
+    }
+
+    [Fact]
+    public async Task Engine_ReasoningEffortDraftAndOff_AndInvalidEffortRejectedCleanly()
+    {
+        string tempDir = M4aTestHelpers.CreateTempDirectory("m4a_r1_effort");
+        try
+        {
+            string[] vocab =
+            [
+                "<bos>", "<eos>", "\u010A", "\u010A\u010A",
+                "<think>", "</think>", "<|im_start|>", "<|im_end|>",
+                "h", "t1", "ANS", "DraftWord"
+            ];
+            string[] merges = ["\u010A \u010A"];
+            const int dim = 16;
+            float[] embd = new float[vocab.Length * dim];
+            float[] outW = new float[vocab.Length * dim];
+
+            SetBasisTransition(embd, outW, dim, fromTok: 2, toTok: 4, basis: 0);
+            SetBasisTransition(embd, outW, dim, fromTok: 4, toTok: 9, basis: 1);
+            SetBasisTransition(embd, outW, dim, fromTok: 9, toTok: 9, basis: 1);
+            SetBasisTransition(embd, outW, dim, fromTok: 3, toTok: 10, basis: 2);
+            SetBasisTransition(embd, outW, dim, fromTok: 10, toTok: 1, basis: 3);
+
+            string modelPath = Path.Combine(tempDir, "effort_think.gguf");
+            M4aTestHelpers.WriteSyntheticGguf(
+                modelPath, vocab, eosTokenId: 1, bosTokenId: 0, dim: dim,
+                tokenEmbeddings: embd, outputWeights: outW, merges: merges);
+
+            using var engine = new ContinuousBatchEngine(
+                modelPath, totalKvBlocks: 64, maxBatchSize: 4, maxSeqLen: 256, seed: 11, useGpu: false,
+                defaultMaxReasoningTokens: 0);
+
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                engine.EnqueueAsync(new InferenceRequest
+                {
+                    Messages = [new ChatMessage { Role = "user", Content = "h" }],
+                    ReasoningEffort = "not_a_real_effort",
+                    MaxTokens = 10
+                }));
+
+            var (draftState, draftStream) = await engine.EnqueueAsync(new InferenceRequest
+            {
+                Messages = [new ChatMessage { Role = "user", Content = "h" }],
+                ReasoningEffort = "draft",
+                Temperature = 0f,
+                MaxTokens = 20
+            });
+            await foreach (var _ in draftStream) { }
+            string draftText = await draftState.Completion.Task;
+            Assert.Equal("stop", draftState.FinishReason);
+            Assert.Equal(ReasoningBudgetPolicy.ComputeAutoMaxReasoningTokens(20), draftState.SamplingOptions.MaxReasoningTokens);
+            Assert.Contains("\n</think>\n\nANS", draftText, StringComparison.Ordinal);
+
+            var (offState, offStream) = await engine.EnqueueAsync(new InferenceRequest
+            {
+                Messages = [new ChatMessage { Role = "user", Content = "h" }],
+                ReasoningEffort = "off",
+                Temperature = 0f,
+                MaxTokens = 5
+            });
+            await foreach (var _ in offStream) { }
+            string offText = await offState.Completion.Task;
+            Assert.Equal("stop", offState.FinishReason);
+            Assert.Equal(0, offState.SamplingOptions.MaxReasoningTokens);
+            Assert.Equal("ANS", offText);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static void SetBasisTransition(float[] embd, float[] outW, int dim, int fromTok, int toTok, int basis)
     {
         embd[fromTok * dim + basis] = 1.0f;

@@ -52,6 +52,9 @@ public sealed class ChatTemplateKwargs
 {
     [JsonPropertyName("enable_thinking")]
     public bool? EnableThinking { get; set; }
+
+    [JsonPropertyName("reasoning_effort")]
+    public string? ReasoningEffort { get; set; }
 }
 
 public sealed class StreamOptions
@@ -330,6 +333,9 @@ public sealed class InferenceRequest
     [JsonPropertyName("enable_thinking")]
     public bool? EnableThinking { get; set; }
 
+    [JsonPropertyName("reasoning_effort")]
+    public string? ReasoningEffort { get; set; }
+
     [JsonPropertyName("chat_template_kwargs")]
     public ChatTemplateKwargs? ChatTemplateKwargs { get; set; }
 
@@ -375,6 +381,12 @@ public sealed class InferenceRequest
 
     [JsonIgnore]
     public bool? EffectiveEnableThinking => ChatTemplateKwargs?.EnableThinking ?? EnableThinking;
+
+    [JsonIgnore]
+    public string? EffectiveReasoningEffort =>
+        !string.IsNullOrWhiteSpace(ChatTemplateKwargs?.ReasoningEffort)
+            ? ChatTemplateKwargs.ReasoningEffort
+            : ReasoningEffort;
 
     [JsonIgnore]
     public bool HasExplicitReasoningBudget =>
