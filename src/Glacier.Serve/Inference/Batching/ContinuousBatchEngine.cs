@@ -510,12 +510,12 @@ public sealed class ContinuousBatchEngine : IDisposable
         float topP = request.EffectiveTopP;
         float repPenalty = request.EffectiveRepetitionPenalty;
 
-        if (temp < 0f || float.IsNaN(temp))
-            throw new ArgumentOutOfRangeException(nameof(request), temp, "Temperature must be non-negative.");
-        if (topP < 0f || topP > 1f || float.IsNaN(topP))
-            throw new ArgumentOutOfRangeException(nameof(request), topP, "TopP must be in [0.0, 1.0].");
-        if (repPenalty <= 0f || float.IsNaN(repPenalty))
-            throw new ArgumentOutOfRangeException(nameof(request), repPenalty, "RepetitionPenalty must be greater than zero.");
+        if (temp < 0f || !float.IsFinite(temp) || temp > 10f)
+            throw new ArgumentOutOfRangeException(nameof(request), temp, "Temperature must be finite and in [0.0, 10.0].");
+        if (topP < 0f || topP > 1f || !float.IsFinite(topP))
+            throw new ArgumentOutOfRangeException(nameof(request), topP, "TopP must be finite and in [0.0, 1.0].");
+        if (repPenalty <= 0f || !float.IsFinite(repPenalty) || repPenalty > 100f)
+            throw new ArgumentOutOfRangeException(nameof(request), repPenalty, "RepetitionPenalty must be finite and in (0.0, 100.0].");
 
         if (!TryParseReasoningEffort(request.EffectiveReasoningEffort, out ServeReasoningEffortMode effortMode))
         {

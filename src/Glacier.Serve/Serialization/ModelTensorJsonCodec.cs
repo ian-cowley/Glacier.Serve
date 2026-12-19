@@ -12,9 +12,21 @@ using Glacier.Serve.Models;
 /// </summary>
 internal static class ModelTensorJsonCodec
 {
+    private const long MaxJsonTensorElements = 16L * 1024 * 1024;
+
     public static ModelTensor ParseKServeTensor(string name, ModelDataType dataType, int[] shape, JsonElement dataElement)
     {
         long expectedCount = ModelTensor.ComputeElementCount(shape);
+        if (expectedCount > MaxJsonTensorElements)
+            throw new ArgumentOutOfRangeException(nameof(shape), $"Tensor '{name}' element count {expectedCount} exceeds maximum allowed ({MaxJsonTensorElements}).");
+
+        if (dataElement.ValueKind != JsonValueKind.Array && shape.Length > 0)
+            throw new ArgumentException($"Tensor '{name}' data must be a JSON array.", nameof(dataElement));
+
+        long actualCount = CountJsonElementsBounded(dataElement, expectedCount);
+        if (actualCount != expectedCount)
+            throw new ArgumentException($"Tensor '{name}' data length {actualCount} does not match shape element count {expectedCount}.", nameof(dataElement));
+
         int count = checked((int)expectedCount);
 
         switch (dataType)
@@ -244,6 +256,21 @@ internal static class ModelTensorJsonCodec
         else if (double.IsPositiveInfinity(v)) writer.WriteStringValue("Infinity");
         else if (double.IsNegativeInfinity(v)) writer.WriteStringValue("-Infinity");
         else writer.WriteNumberValue(v);
+    }
+
+    private static long CountJsonElementsBounded(JsonElement element, long maxExpected)
+    {
+        if (element.ValueKind != JsonValueKind.Array)
+            return 1;
+
+        long total = 0;
+        foreach (JsonElement child in element.EnumerateArray())
+        {
+            total += CountJsonElementsBounded(child, maxExpected - total);
+            if (total > maxExpected)
+                return total;
+        }
+        return total;
     }
 
     private static void ReadElements<T>(JsonElement element, T[] destination, ref int index, Func<JsonElement, T> converter)

@@ -140,7 +140,8 @@ public static class KServeGrpcEndpoints
             }
             catch (Exception ex)
             {
-                await WriteGrpcErrorAsync(ctx.Response, GrpcStatusInternal, ex.Message).ConfigureAwait(false);
+                string message = app.IncludeExceptionDetailsInErrors ? ex.Message : "Internal server error.";
+                await WriteGrpcErrorAsync(ctx.Response, GrpcStatusInternal, message).ConfigureAwait(false);
                 return;
             }
 

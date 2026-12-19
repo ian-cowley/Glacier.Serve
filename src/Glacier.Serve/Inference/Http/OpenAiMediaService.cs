@@ -319,6 +319,9 @@ public sealed class OpenAiMediaService : IDisposable
         FlowSolverKind solver = ParseSolver(request.Solver, FlowSolverKind.Euler);
         FlowGuidanceMode guidanceMode = ParseGuidanceMode(request.GuidanceMode, FlowGuidanceMode.StandardCfg);
         float cfgScale = request.CfgScale ?? request.GuidanceScale ?? 3.5f;
+        if (!float.IsFinite(cfgScale) || cfgScale < 0f)
+            throw new ArgumentOutOfRangeException(nameof(request), cfgScale, "cfg_scale must be finite and non-negative.");
+        int? steps = request.Steps.HasValue ? Math.Clamp(request.Steps.Value, 1, 200) : null;
 
         IReadOnlyList<GeneratedImagePayload> images;
         await _imageLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -339,7 +342,7 @@ public sealed class OpenAiMediaService : IDisposable
                     {
                         Width = width,
                         Height = height,
-                        NumSteps = request.Steps,
+                        NumSteps = steps,
                         GuidanceScale = cfgScale,
                         Seed = itemSeed,
                         NegativePrompt = request.NegativePrompt,
@@ -427,6 +430,13 @@ public sealed class OpenAiMediaService : IDisposable
 
         if (width <= 0 || height <= 0 || numFrames <= 0)
             throw new ArgumentOutOfRangeException(nameof(request), "Video width, height, and num_frames must be positive.");
+        if (width > 2048 || height > 2048 || numFrames > 256 || checked((long)width * height * numFrames) > 256_000_000L)
+            throw new ArgumentOutOfRangeException(nameof(request), "Video dimensions or frame count exceed maximum allowed bounds (2048x2048, 256 frames, 256M total pixel-frames).");
+        if (!float.IsFinite(cfgScale) || cfgScale < 0f)
+            throw new ArgumentOutOfRangeException(nameof(request), cfgScale, "cfg_scale must be finite and non-negative.");
+        float strength = request.Strength ?? 0.75f;
+        if (!float.IsFinite(strength) || strength < 0f || strength > 1f)
+            throw new ArgumentOutOfRangeException(nameof(request), strength, "strength must be finite and in [0.0, 1.0].");
 
         string format = string.IsNullOrWhiteSpace(request.Format)
             ? "apng"
@@ -474,7 +484,7 @@ public sealed class OpenAiMediaService : IDisposable
                     NegativePrompt = string.IsNullOrWhiteSpace(request.NegativePrompt)
                         ? VideoGenerationOptions.DefaultNegativePrompt
                         : request.NegativePrompt,
-                    Strength = request.Strength ?? 0.75f,
+                    Strength = strength,
                     EvictDiTBeforeVaeDecode = true
                 };
 
