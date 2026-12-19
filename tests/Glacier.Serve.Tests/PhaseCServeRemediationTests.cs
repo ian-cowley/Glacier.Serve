@@ -627,16 +627,16 @@ public sealed class PhaseCServeRemediationTests : IDisposable
 
         using var engine = new ContinuousBatchEngine(
             ggufPath,
-            totalKvBlocks: 16,
+            totalKvBlocks: 256,
             maxBatchSize: 4,
-            maxSeqLen: 128,
+            maxSeqLen: 4096,
             useGpu: false);
 
         using var cts = new CancellationTokenSource();
         var req = new InferenceRequest
         {
             Prompt = "Generate many tokens",
-            MaxTokens = 100,
+            MaxTokens = 3500,
             Temperature = 0f
         };
 
@@ -645,8 +645,8 @@ public sealed class PhaseCServeRemediationTests : IDisposable
         await using (var enumerator = tokenStream.GetAsyncEnumerator())
         {
             Assert.True(await enumerator.MoveNextAsync());
-            // Cancel mid-generation while sequence holds KV blocks!
-            await cts.CancelAsync();
+            // Cancel synchronously right after the first token while sequence holds KV blocks.
+            cts.Cancel();
         }
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
