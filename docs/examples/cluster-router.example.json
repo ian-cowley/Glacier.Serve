@@ -1,0 +1,169 @@
+{
+  "default_model_alias": "auto",
+  "health_check_interval_seconds": 15,
+  "health_check_timeout_seconds": 3,
+  "request_timeout_seconds": 180,
+  "circuit_breaker_seconds": 20,
+  "enable_auto_failover": true,
+  "enable_task_classification": true,
+  "nodes": [
+    {
+      "id": "light-router-embed",
+      "base_url": "http://127.0.0.1:8081",
+      "upstream_model": "small-embed-model",
+      "tier": 0,
+      "priority": 10,
+      "max_concurrent_requests": 1,
+      "weight": 1,
+      "health_path": "/v1/models",
+      "enabled": true,
+      "capabilities": {
+        "modalities": ["text", "embeddings"],
+        "supports_tools": false,
+        "supports_thinking": false,
+        "supports_streaming": true,
+        "max_context_tokens": 8192,
+        "estimated_decode_tok_per_sec": 60,
+        "intelligence_rank": 20,
+        "strengths": ["fast", "low-power", "embeddings"]
+      }
+    },
+    {
+      "id": "utility-small",
+      "base_url": "http://127.0.0.1:8082",
+      "upstream_model": "small-tool-model",
+      "tier": 3,
+      "priority": 20,
+      "max_concurrent_requests": 1,
+      "weight": 1,
+      "health_path": "/v1/models",
+      "enabled": true,
+      "disable_thinking": true,
+      "capabilities": {
+        "modalities": ["text"],
+        "supports_tools": true,
+        "supports_thinking": true,
+        "supports_streaming": true,
+        "max_context_tokens": 32768,
+        "estimated_decode_tok_per_sec": 18,
+        "intelligence_rank": 40,
+        "strengths": ["fast", "tool-calling", "trivial", "low-power"]
+      }
+    },
+    {
+      "id": "primary-workhorse",
+      "base_url": "http://127.0.0.1:8083",
+      "upstream_model": "mid-moe-model",
+      "tier": 1,
+      "priority": 10,
+      "max_concurrent_requests": 2,
+      "weight": 2,
+      "health_path": "/v1/models",
+      "enabled": true,
+      "default_temperature": 0.6,
+      "capabilities": {
+        "modalities": ["text", "vision"],
+        "supports_tools": true,
+        "supports_thinking": true,
+        "supports_streaming": true,
+        "max_context_tokens": 32768,
+        "estimated_decode_tok_per_sec": 80,
+        "intelligence_rank": 80,
+        "strengths": ["general", "coding", "sql", "tool-calling", "vision", "fast"]
+      }
+    },
+    {
+      "id": "deep-specialist",
+      "base_url": "http://127.0.0.1:8084",
+      "upstream_model": "large-coding-model",
+      "tier": 2,
+      "priority": 15,
+      "max_concurrent_requests": 1,
+      "weight": 1,
+      "health_path": "/v1/models",
+      "enabled": true,
+      "capabilities": {
+        "modalities": ["text"],
+        "supports_tools": true,
+        "supports_thinking": true,
+        "supports_streaming": true,
+        "max_context_tokens": 65536,
+        "estimated_decode_tok_per_sec": 30,
+        "intelligence_rank": 95,
+        "strengths": ["coding", "csharp", "python", "math", "agentic", "long-context"]
+      }
+    },
+    {
+      "id": "cloud-fallback",
+      "base_url": "https://api.example.com",
+      "upstream_model": "fallback-model",
+      "api_key_env_var": "CLOUD_FALLBACK_API_KEY",
+      "tier": 9,
+      "priority": 900,
+      "max_concurrent_requests": 4,
+      "weight": 1,
+      "health_path": "/v1/models",
+      "enabled": false,
+      "capabilities": {
+        "modalities": ["text", "vision"],
+        "supports_tools": true,
+        "supports_thinking": true,
+        "supports_streaming": true,
+        "max_context_tokens": 128000,
+        "estimated_decode_tok_per_sec": 60,
+        "intelligence_rank": 99,
+        "strengths": ["coding", "csharp", "python", "sql", "math", "agentic", "general"]
+      }
+    }
+  ],
+  "rules": [
+    {
+      "name": "embeddings",
+      "require_embeddings": true,
+      "sort_by": "priority_asc"
+    },
+    {
+      "name": "vision",
+      "match_model_aliases": ["auto", "vision", "smart"],
+      "require_vision": true,
+      "sort_by": "intelligence_desc"
+    },
+    {
+      "name": "deep-code-explicit",
+      "match_model_aliases": ["deep-code"],
+      "min_intelligence": 85,
+      "sort_by": "intelligence_desc",
+      "fallback_node_ids": ["primary-workhorse"]
+    },
+    {
+      "name": "deep-code-auto",
+      "match_model_aliases": ["auto"],
+      "match_task_kinds": ["csharp", "math"],
+      "min_intelligence": 85,
+      "sort_by": "intelligence_desc",
+      "fallback_node_ids": ["primary-workhorse"]
+    },
+    {
+      "name": "fast-alias",
+      "match_model_aliases": ["fast"],
+      "sort_by": "speed_desc"
+    },
+    {
+      "name": "trivial-and-low-power",
+      "match_model_aliases": ["auto"],
+      "match_task_kinds": ["trivial"],
+      "max_intelligence": 50,
+      "preferred_tiers": [3, 1],
+      "sort_by": "tier_asc",
+      "fallback_node_ids": ["primary-workhorse"]
+    },
+    {
+      "name": "tools-and-coding",
+      "match_model_aliases": ["auto", "smart"],
+      "match_task_kinds": ["tool_call", "sql", "python", "coding", "general"],
+      "min_intelligence": 70,
+      "sort_by": "speed_desc",
+      "fallback_node_ids": ["deep-specialist"]
+    }
+  ]
+}
