@@ -51,12 +51,16 @@ scratch/
 appsettings*.json
 !appsettings.template.json
 *.env*
+!.env.example
+*.vault
+.vault_pass
 *.key
 *.pem
+*.pfx
+*.p12
 secrets*.json
-
+*.secret*
 
 bin/
 obj/
 *.tmp
-!.env.example

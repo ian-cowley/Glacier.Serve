@@ -24,6 +24,10 @@ using Glacier.Serve.Serialization;
 public sealed class GlacierServeApp : IDisposable
 {
     public const long DefaultMaxRequestBodySize = 32L * 1024 * 1024; // 32 MB
+    public const int DefaultMaxConcurrentConnections = 256;
+    public static readonly TimeSpan DefaultHeaderTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultBodyReadTimeout = TimeSpan.FromSeconds(60);
+    internal const int MaxHeaderBytes = 16384;
     internal const int MaxHeaderCount = 128;
     private const int MaxChunkHeaderLineBytes = 128;
     private const int MaxChunkTrailerLines = 64;
@@ -100,8 +104,14 @@ public sealed class GlacierServeApp : IDisposable
                     _authExemptPaths.Add(NormalizePath(p));
             }
         }
-        _connectionGate = maxConcurrentConnections > 0 ? new SemaphoreSlim(maxConcurrentConnections, maxConcurrentConnections) : null;
-        _headerTimeout = headerTimeout;
+        _connectionGate = maxConcurrentConnections > 0
+            ? new SemaphoreSlim(maxConcurrentConnections, maxConcurrentConnections)
+            : (maxConcurrentConnections == 0
+                ? new SemaphoreSlim(DefaultMaxConcurrentConnections, DefaultMaxConcurrentConnections)
+                : null);
+        _headerTimeout = headerTimeout.HasValue
+            ? (headerTimeout.Value == Timeout.InfiniteTimeSpan ? null : headerTimeout.Value)
+            : DefaultHeaderTimeout;
     }
 
     internal static string NormalizePath(string path)
@@ -539,15 +549,24 @@ public sealed class GlacierServeApp : IDisposable
                     }
 
                     int expectedLen = (int)contentLength;
+                    using CancellationTokenSource? bodyDeadlineCts = _headerTimeout.HasValue
+                        ? CreateBodyDeadlineCts(_headerTimeout, connCts.Token)
+                        : null;
+                    CancellationToken bodyCt = bodyDeadlineCts?.Token ?? connCts.Token;
                     while (buffer.Length < expectedLen)
                     {
                         if (readResult.IsCompleted) break;
                         reader.AdvanceTo(buffer.Start, buffer.End);
                         try
                         {
-                            readResult = await ReadWithIdleTimeoutAsync(reader, _headerTimeout, connCts.Token).ConfigureAwait(false);
+                            readResult = await ReadWithIdleTimeoutAsync(reader, _headerTimeout, bodyCt).ConfigureAwait(false);
                         }
                         catch (RequestIdleTimeoutException)
+                        {
+                            await WriteTimeoutAndFlushAsync(writer, connCts.Token).ConfigureAwait(false);
+                            return;
+                        }
+                        catch (OperationCanceledException) when (bodyDeadlineCts is { IsCancellationRequested: true } && !connCts.IsCancellationRequested)
                         {
                             await WriteTimeoutAndFlushAsync(writer, connCts.Token).ConfigureAwait(false);
                             return;
@@ -845,7 +864,40 @@ public sealed class GlacierServeApp : IDisposable
         BadRequest
     }
 
+    private static CancellationTokenSource CreateBodyDeadlineCts(TimeSpan? idleTimeout, CancellationToken connCt)
+    {
+        TimeSpan totalTimeout = idleTimeout.HasValue && idleTimeout.Value > TimeSpan.Zero
+            ? TimeSpan.FromMilliseconds(Math.Min(Math.Max(idleTimeout.Value.TotalMilliseconds * 4.0, 1000.0), DefaultBodyReadTimeout.TotalMilliseconds))
+            : DefaultBodyReadTimeout;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(connCt);
+        cts.CancelAfter(totalTimeout);
+        return cts;
+    }
+
     private static async ValueTask<(BodyReadStatus Status, ReadOnlySequence<byte> RemainingBuffer)> ReadChunkedBodyAsync(
+        PipeReader reader,
+        ReadOnlySequence<byte> buffer,
+        bool isCompleted,
+        long maxBodyBytes,
+        HttpRequest request,
+        TimeSpan? idleTimeout,
+        CancellationToken connCt)
+    {
+        using CancellationTokenSource? bodyDeadlineCts = idleTimeout.HasValue
+            ? CreateBodyDeadlineCts(idleTimeout, connCt)
+            : null;
+        CancellationToken bodyCt = bodyDeadlineCts?.Token ?? connCt;
+        try
+        {
+            return await ReadChunkedBodyCoreAsync(reader, buffer, isCompleted, maxBodyBytes, request, idleTimeout, bodyCt).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (bodyDeadlineCts is { IsCancellationRequested: true } && !connCt.IsCancellationRequested)
+        {
+            throw new RequestIdleTimeoutException();
+        }
+    }
+
+    private static async ValueTask<(BodyReadStatus Status, ReadOnlySequence<byte> RemainingBuffer)> ReadChunkedBodyCoreAsync(
         PipeReader reader,
         ReadOnlySequence<byte> buffer,
         bool isCompleted,
@@ -978,7 +1030,7 @@ public sealed class GlacierServeApp : IDisposable
             }
 
             int chunkInt = (int)chunkSize;
-            while (buffer.Length < chunkInt + 2)
+            while (buffer.Length < (long)chunkInt + 2L)
             {
                 if (isCompleted)
                     return (BodyReadStatus.BadRequest, buffer);
@@ -1228,11 +1280,11 @@ public sealed class GlacierServeApp : IDisposable
         out RouteMatch routeMatch,
         out int totalConsumed)
     {
-        int maxHeaderScan = (int)Math.Min(buffer.Length, 16384);
+        int maxHeaderScan = (int)Math.Min(buffer.Length, MaxHeaderBytes);
         if (buffer.IsSingleSegment)
         {
             return TryParseSpanHeadersAndMatch(
-                buffer.FirstSpan,
+                buffer.FirstSpan[..maxHeaderScan],
                 router,
                 ref headers,
                 out method,
@@ -1418,6 +1470,8 @@ public sealed class GlacierServeApp : IDisposable
 
                 headers[headerNameStr] = headerValueStr;
                 totalConsumed += hConsumed;
+                if (totalConsumed > MaxHeaderBytes)
+                    return HeaderParseResult.HeadersTooLarge;
                 headerSpan = span[totalConsumed..];
             }
             else

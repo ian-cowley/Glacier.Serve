@@ -205,7 +205,7 @@ public static class KServeEndpoints
 
                 if (TryGetIntParameter(inp.Parameters, "binary_data_size", out int binarySize))
                 {
-                    if (binarySize < 0 || binaryOffset + binarySize > rawBinaryTail.Length)
+                    if (binarySize < 0 || binarySize > rawBinaryTail.Length - binaryOffset)
                         throw new ArgumentException($"Input '{inp.Name}' binary_data_size ({binarySize}) exceeds remaining binary body.");
 
                     ReadOnlySpan<byte> slice = rawBinaryTail.Slice(binaryOffset, binarySize);

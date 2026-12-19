@@ -37,7 +37,7 @@ public static class OpenAiMediaEndpoints
                 return;
             }
 
-            await ExecuteEndpointAsync(ctx, async () =>
+            await ExecuteEndpointAsync(ctx, app.IncludeExceptionDetailsInErrors, async () =>
             {
                 MediaBinaryResponse res = await service.SynthesizeSpeechAsync(req, ctx.RequestAborted).ConfigureAwait(false);
                 ctx.Response.StatusCode = res.StatusCode;
@@ -49,7 +49,7 @@ public static class OpenAiMediaEndpoints
         // 2. POST /v1/audio/transcriptions (multipart/form-data OR raw WAV/PCM)
         app.MapPost("/v1/audio/transcriptions", async ctx =>
         {
-            await ExecuteEndpointAsync(ctx, async () =>
+            await ExecuteEndpointAsync(ctx, app.IncludeExceptionDetailsInErrors, async () =>
             {
                 if (ctx.Request.Body.IsEmpty)
                 {
@@ -122,7 +122,7 @@ public static class OpenAiMediaEndpoints
                 return;
             }
 
-            await ExecuteEndpointAsync(ctx, async () =>
+            await ExecuteEndpointAsync(ctx, app.IncludeExceptionDetailsInErrors, async () =>
             {
                 MediaBinaryResponse res = await service.GenerateImagesAsync(req, ctx.RequestAborted).ConfigureAwait(false);
                 ctx.Response.StatusCode = res.StatusCode;
@@ -141,7 +141,7 @@ public static class OpenAiMediaEndpoints
                 return;
             }
 
-            await ExecuteEndpointAsync(ctx, async () =>
+            await ExecuteEndpointAsync(ctx, app.IncludeExceptionDetailsInErrors, async () =>
             {
                 MediaBinaryResponse res = await service.GenerateVideoAsync(req, ctx.RequestAborted).ConfigureAwait(false);
                 ctx.Response.StatusCode = res.StatusCode;
@@ -160,7 +160,7 @@ public static class OpenAiMediaEndpoints
                 return;
             }
 
-            await ExecuteEndpointAsync(ctx, async () =>
+            await ExecuteEndpointAsync(ctx, app.IncludeExceptionDetailsInErrors, async () =>
             {
                 OpenAiEmbeddingResponse res = await service.CreateEmbeddingsAsync(req, ctx.RequestAborted).ConfigureAwait(false);
                 await ctx.Response.WriteJsonAsync(res, ServeJsonContext.Default.OpenAiEmbeddingResponse, ctx.RequestAborted).ConfigureAwait(false);
@@ -170,7 +170,7 @@ public static class OpenAiMediaEndpoints
         // 6. GET /v1/media/capabilities
         app.MapGet("/v1/media/capabilities", async ctx =>
         {
-            await ExecuteEndpointAsync(ctx, async () =>
+            await ExecuteEndpointAsync(ctx, app.IncludeExceptionDetailsInErrors, async () =>
             {
                 MediaCapabilitiesResponse caps = service.GetCapabilities();
                 await ctx.Response.WriteJsonAsync(caps, ServeJsonContext.Default.MediaCapabilitiesResponse, ctx.RequestAborted).ConfigureAwait(false);
@@ -178,7 +178,7 @@ public static class OpenAiMediaEndpoints
         });
     }
 
-    private static async Task ExecuteEndpointAsync(HttpContext ctx, Func<Task> action)
+    private static async Task ExecuteEndpointAsync(HttpContext ctx, bool includeExceptionDetails, Func<Task> action)
     {
         try
         {
@@ -215,7 +215,8 @@ public static class OpenAiMediaEndpoints
         catch (Exception ex)
         {
             GlacierDiagnostics.LogWarning($"[Glacier.Serve] Unhandled error in OpenAI media endpoint: {ex.Message}", ex);
-            await WriteErrorAsync(ctx.Response, 500, ex.Message, "server_error", ctx.RequestAborted).ConfigureAwait(false);
+            string message = includeExceptionDetails ? ex.Message : "An internal server error occurred.";
+            await WriteErrorAsync(ctx.Response, 500, message, "server_error", ctx.RequestAborted).ConfigureAwait(false);
         }
     }
 

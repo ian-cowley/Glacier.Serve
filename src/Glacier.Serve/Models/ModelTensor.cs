@@ -190,6 +190,10 @@ public sealed class ModelTensor
         int[] clonedShape = ValidateAndCloneShape(shape, out long elementCount);
         if (dataType == ModelDataType.BYTES)
         {
+            // Each BYTES element requires a 4-byte little-endian length prefix.
+            if (elementCount > rawBytes.Length / 4)
+                throw new ArgumentException("Truncated KServe BYTES tensor header.", nameof(rawBytes));
+
             var items = new ReadOnlyMemory<byte>[elementCount];
             int offset = 0;
             for (long i = 0; i < elementCount; i++)
