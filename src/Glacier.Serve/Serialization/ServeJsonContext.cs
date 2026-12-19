@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Glacier.Serve.Inference.Batching;
+using Glacier.Serve.Inference.Routing;
 
 public sealed class ChatCompletionResponse
 {
@@ -565,6 +566,18 @@ public sealed class MediaLoadedEnginesDto
 [JsonSerializable(typeof(MediaLoadedEnginesDto))]
 [JsonSerializable(typeof(List<int>))]
 [JsonSerializable(typeof(float[]))]
+[JsonSerializable(typeof(ClusterRouterConfig))]
+[JsonSerializable(typeof(ModelNodeConfig))]
+[JsonSerializable(typeof(List<ModelNodeConfig>))]
+[JsonSerializable(typeof(ModelNodeCapabilities))]
+[JsonSerializable(typeof(RoutingRuleConfig))]
+[JsonSerializable(typeof(List<RoutingRuleConfig>))]
+[JsonSerializable(typeof(ClusterRouterStatusResponse))]
+[JsonSerializable(typeof(ClusterNodeStatusDto))]
+[JsonSerializable(typeof(List<ClusterNodeStatusDto>))]
+[JsonSerializable(typeof(RoutingExplainResponse))]
+[JsonSerializable(typeof(RoutingCandidateDto))]
+[JsonSerializable(typeof(List<RoutingCandidateDto>))]
 public partial class ServeJsonContext : JsonSerializerContext
 {
 }
