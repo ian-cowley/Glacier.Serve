@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.12.0 (2026-12-21)
+
+- Aligned package dependencies across the Apple Silicon M6 / ARM64 NEON release wave: `Glacier.Agent` (`1.11.0` -> `1.12.0`), `Glacier.Formats` (`2.0.0` -> `2.1.0`), `Glacier.Inference` (`1.15.0` -> `1.16.0`), `Glacier.Media` (`1.2.0` -> `1.3.0`), `Glacier.MemEx` (`1.6.1` -> `1.6.3`), `Glacier.Polaris` (`1.2.7` -> `1.2.11`), `Glacier.Tensor` (`2.0.0` -> `2.1.0`), and `Glacier.Tune` (`1.9.0` -> `1.10.0`).
+
 ## v1.11.1 (2026-12-15)
 
 - Aligned `Glacier.Formats` (`2.0.0`) and `Glacier.Tensor` (`2.0.0`) package dependencies.
