@@ -65,9 +65,10 @@ public sealed class SequenceState
         int endThinkId,
         int maxReasoningTokens,
         ReadOnlySpan<int> promptTokens,
-        string? promptText)
+        string? promptText,
+        bool isGemmaChannel = false)
     {
-        _thinkTracker = new ReasoningBudgetTracker(thinkId, endThinkId, maxReasoningTokens, promptTokens, promptText);
+        _thinkTracker = new ReasoningBudgetTracker(thinkId, endThinkId, maxReasoningTokens, promptTokens, promptText, isGemmaChannel);
         IsInReasoningBlock = _thinkTracker.InThink;
         CurrentReasoningTokens = _thinkTracker.ReasoningTokens;
         ForcedThinkClose = _thinkTracker.ForcedThinkClose;
@@ -87,7 +88,7 @@ public sealed class SequenceState
         return shouldForceClose;
     }
 
-    internal void ObserveUnbudgetedReasoningToken(int tokenId, int thinkId, int endThinkId, bool useSingleTokenDelimiters)
+    internal void ObserveUnbudgetedReasoningToken(int tokenId, int thinkId, int endThinkId, bool useSingleTokenDelimiters, bool isGemmaChannel = false)
     {
         if (useSingleTokenDelimiters)
         {
@@ -107,14 +108,15 @@ public sealed class SequenceState
             return;
         }
 
-        const string openTag = "<think>";
-        const string closeTag = "</think>";
+        string openTag = isGemmaChannel ? "<|channel>thought" : "<think>";
+        string closeTag = isGemmaChannel ? "<channel|>" : "</think>";
         int curLen = GeneratedTextBuilder.Length;
-        int scanStart = Math.Max(_unbudgetedMinTagSearchPos, _unbudgetedScannedTextLen - (closeTag.Length - 1));
+        int scanStart = Math.Max(_unbudgetedMinTagSearchPos, _unbudgetedScannedTextLen - (Math.Max(openTag.Length, closeTag.Length) - 1));
         int windowLen = curLen - scanStart;
         bool sawTag = false;
 
-        if (windowLen >= openTag.Length)
+        int minTagLen = Math.Min(openTag.Length, closeTag.Length);
+        if (windowLen >= minTagLen)
         {
             Span<char> stackBuf = windowLen <= 256 ? stackalloc char[windowLen] : default;
             char[]? rented = windowLen > 256 ? new char[windowLen] : null;
@@ -122,7 +124,7 @@ public sealed class SequenceState
             GeneratedTextBuilder.CopyTo(scanStart, window, windowLen);
 
             int cursor = 0;
-            while (cursor <= window.Length - openTag.Length)
+            while (cursor <= window.Length - minTagLen)
             {
                 ReadOnlySpan<char> rem = window.Slice(cursor);
                 int openRel = rem.IndexOf(openTag.AsSpan(), StringComparison.Ordinal);

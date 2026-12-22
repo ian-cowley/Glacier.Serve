@@ -649,12 +649,14 @@ public sealed class ContinuousBatchEngine : IDisposable
             else if (_defaultReasoningLoopMinPeriod != 1)
                 state.SamplingOptions.ReasoningLoopMinPeriod = _defaultReasoningLoopMinPeriod;
 
+            bool isGemmaChannel = !(state.SamplingOptions.ThinkTokenId >= 0 && state.SamplingOptions.EndThinkTokenId >= 0) && _tokenizer.HasGemma4Turns;
             state.InitializeReasoningTracker(
                 state.SamplingOptions.ThinkTokenId,
                 state.SamplingOptions.EndThinkTokenId,
                 resolvedBudget,
                 promptTokens,
-                promptText);
+                promptText,
+                isGemmaChannel);
 
             Interlocked.Increment(ref _waitingCount);
             _sleepDaemon?.RecordActivity();
@@ -1613,8 +1615,9 @@ public sealed class ContinuousBatchEngine : IDisposable
         // 4. Incremental stateful UTF-8 decoding (prevents U+FFFD on split multi-byte BPE tokens)
         DecodeTokenBytesIntoBuilder(seq, nextToken);
 
-        // 5. Update single-token or multi-token <think> reasoning tracker and detect forced close
+        // 5. Update single-token or multi-token <think> / Gemma4 <|channel>thought reasoning tracker and detect forced close
         bool useSingleTokenThinkDelimiters = seq.SamplingOptions.ThinkTokenId >= 0 && seq.SamplingOptions.EndThinkTokenId >= 0;
+        bool isGemmaChannel = !useSingleTokenThinkDelimiters && _tokenizer.HasGemma4Turns;
         if (seq.SamplingOptions.MaxReasoningTokens > 0)
         {
             shouldForceCloseThink = seq.ObserveReasoningTokenAndShouldForceClose(nextToken, useSingleTokenThinkDelimiters);
@@ -1647,7 +1650,8 @@ public sealed class ContinuousBatchEngine : IDisposable
                 nextToken,
                 seq.SamplingOptions.ThinkTokenId,
                 seq.SamplingOptions.EndThinkTokenId,
-                useSingleTokenThinkDelimiters);
+                useSingleTokenThinkDelimiters,
+                isGemmaChannel);
         }
 
         // 6. StopSequences holdback & truncation enforcement
@@ -1665,10 +1669,10 @@ public sealed class ContinuousBatchEngine : IDisposable
             return;
         }
 
-        // 8. Queue forced \n</think>\n\n tokens if reasoning budget or loop guard triggered
+        // 8. Queue forced \n</think>\n\n (or Gemma4 \n<channel|>) tokens if reasoning budget or loop guard triggered
         if (shouldForceCloseThink)
         {
-            int[] closeTokens = ReasoningBudgetPolicy.BuildEndThinkTokens(_tokenizer, seq.SamplingOptions.EndThinkTokenId);
+            int[] closeTokens = ReasoningBudgetPolicy.BuildEndThinkTokens(_tokenizer, seq.SamplingOptions.EndThinkTokenId, isGemmaChannel);
             if (closeTokens.Length > 0)
             {
                 seq.EnqueueForcedTokens(closeTokens);
@@ -2191,7 +2195,7 @@ public sealed class ContinuousBatchEngine : IDisposable
         {
             list.Add((m.Role, m.Content ?? string.Empty));
         }
-        bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _);
+        bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _) || _tokenizer.TryGetTokenId("<|think|>", out _);
         bool thinking = effectiveEnableThinking ?? hasThinkToken;
         if (effortMode == ServeReasoningEffortMode.Draft && thinking)
         {
