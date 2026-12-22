@@ -2,6 +2,11 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.12.1 (2026-12-22)
+
+- Aligned `Glacier.Inference` (`1.16.0` -> `1.16.1`, Gemma 4 ABI v3 multimodal bridge & architecture docs) and `Glacier.Rag` (`1.6.0` -> `1.6.1`) dependencies.
+- Included Gemma 4 channel thought token support in continuous batching (`ContinuousBatchEngine` / `SequenceState`, PR `#36`).
+
 ## v1.12.0 (2026-12-21)
 
 - Aligned package dependencies across the Apple Silicon M6 / ARM64 NEON release wave: `Glacier.Agent` (`1.11.0` -> `1.12.0`), `Glacier.Formats` (`2.0.0` -> `2.1.0`), `Glacier.Inference` (`1.15.0` -> `1.16.0`), `Glacier.Media` (`1.2.0` -> `1.3.0`), `Glacier.MemEx` (`1.6.1` -> `1.6.3`), `Glacier.Polaris` (`1.2.7` -> `1.2.11`), `Glacier.Tensor` (`2.0.0` -> `2.1.0`), and `Glacier.Tune` (`1.9.0` -> `1.10.0`).
