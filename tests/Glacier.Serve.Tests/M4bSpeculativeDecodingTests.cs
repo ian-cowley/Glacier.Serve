@@ -780,7 +780,21 @@ public sealed class M4bSpeculativeDecodingTests
 
             Assert.True(specEngine.ActiveBatchSize > 4);
             Assert.False(specEngine.IsSpeculativeDecodingActive);
-            Assert.Equal(0L, specEngine.SpeculativeSteps);
+
+            // Snapshot once all 6 sequences are active (avoiding enqueue-loop scheduling races while 1..4 are active),
+            // then advance several tokens while > 4 remain active and assert speculation executes zero steps.
+            long stepsAtHighBatch = specEngine.SpeculativeSteps;
+            long mtpRoundsAtHighBatch = specEngine.SpeculativeMtpRounds;
+            for (int step = 0; step < 5; step++)
+            {
+                bool[] nextTokens = await Task.WhenAll(streams.Select(s => s.MoveNextAsync().AsTask()));
+                Assert.All(nextTokens, ok => Assert.True(ok));
+            }
+
+            Assert.True(specEngine.ActiveBatchSize > 4);
+            Assert.False(specEngine.IsSpeculativeDecodingActive);
+            Assert.Equal(stepsAtHighBatch, specEngine.SpeculativeSteps);
+            Assert.Equal(mtpRoundsAtHighBatch, specEngine.SpeculativeMtpRounds);
 
             cancelTwo.Cancel();
             for (int i = 0; i < 2; i++)
@@ -800,8 +814,8 @@ public sealed class M4bSpeculativeDecodingTests
                 await tasks[i];
             }
 
-            Assert.True(specEngine.SpeculativeSteps > 0);
-            Assert.True(specEngine.SpeculativeMtpRounds > 0);
+            Assert.True(specEngine.SpeculativeSteps > stepsAtHighBatch);
+            Assert.True(specEngine.SpeculativeMtpRounds > mtpRoundsAtHighBatch);
             Assert.Equal(specEngine.BlockPool.TotalBlocks, specEngine.BlockPool.FreeBlocksCount);
 
             // Wave 2: sequential verification of base vs LoRA greedy token parity against serial baseline
