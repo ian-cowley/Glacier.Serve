@@ -354,6 +354,9 @@ public sealed class InferenceRequest
     [JsonPropertyName("tool_choice")]
     public JsonElement? ToolChoice { get; set; }
 
+    [JsonPropertyName("response_format")]
+    public JsonElement? ResponseFormat { get; set; }
+
     [JsonIgnore]
     public int EffectiveMaxTokens =>
         Options?.NumPredict is > 0 ? Options.NumPredict.Value :

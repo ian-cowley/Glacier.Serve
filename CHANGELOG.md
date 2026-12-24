@@ -2,6 +2,12 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## Unreleased
+
+- **Strict JSON-Schema & Tool-Call Validation (`Glacier.Serve.Inference.Validation`):** Added zero-reflection `JsonSchemaValidator` (`type`, `required`, `properties`, `additionalProperties`, `enum`, `const`, length/numeric/item bounds, `anyOf`/`oneOf`/`allOf`, fenced JSON extraction) and `ToolCallContractValidator` for OpenAI/Anthropic tools and `response_format`, wired into non-streaming `/v1/chat/completions` (`X-Glacier-Tool-Valid`, `X-Glacier-Schema-Valid`).
+- **OOM-Safe VRAM & Concurrency Admission Queue (`InferenceAdmissionController`):** Added KV-cache VRAM reservation, concurrency limits, bounded FIFO queueing with timeouts (`429`), and explicit oversized-request failover signaling (`503` / Anthropic `529` with `FailoverTargetEndpoint`).
+- **Anthropic Messages API Parity (`AnthropicEndpoints`):** Added `MapAnthropicEndpoints` exposing `POST /v1/messages` (non-streaming, `tool_use`/`tool_result` conversion, `thinking` budgets, `X-Glacier-Tool-Valid`, exact streaming SSE event sequence) and `POST /v1/messages/count_tokens`.
+
 ## v1.12.1 (2026-12-22)
 
 - Aligned `Glacier.Inference` (`1.16.0` -> `1.16.1`, Gemma 4 ABI v3 multimodal bridge & architecture docs) and `Glacier.Rag` (`1.6.0` -> `1.6.1`) dependencies.
