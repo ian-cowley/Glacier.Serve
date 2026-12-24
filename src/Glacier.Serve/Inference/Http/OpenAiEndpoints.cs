@@ -13,6 +13,7 @@ using Glacier.Inference.Engine;
 using Glacier.Serve.Core;
 using Glacier.Serve.Diagnostics;
 using Glacier.Serve.Inference.Batching;
+using Glacier.Serve.Inference.Validation;
 using Glacier.Serve.Serialization;
 using Glacier.Serve.Server;
 
@@ -161,6 +162,19 @@ public static class OpenAiEndpoints
                                     Function = new OpenAiToolCallFunction { Name = pc.Name, Arguments = pc.ArgumentsJson }
                                 });
                             }
+
+                            ToolCallValidationReport toolReport = ToolCallContractValidator.ValidateToolCalls(outToolCalls, req.Tools);
+                            ctx.Response.Headers["X-Glacier-Tool-Valid"] = toolReport.IsValid ? "true" : "false";
+                        }
+                    }
+
+                    if (outToolCalls is null && req.ResponseFormat.HasValue)
+                    {
+                        ToolCallValidationReport schemaReport = ToolCallContractValidator.ValidateResponseFormat(outContent, req.ResponseFormat);
+                        ctx.Response.Headers["X-Glacier-Schema-Valid"] = schemaReport.IsValid ? "true" : "false";
+                        if (schemaReport.IsValid && !string.IsNullOrEmpty(schemaReport.ExtractedJson))
+                        {
+                            outContent = schemaReport.ExtractedJson;
                         }
                     }
                     var res = new ChatCompletionResponse
