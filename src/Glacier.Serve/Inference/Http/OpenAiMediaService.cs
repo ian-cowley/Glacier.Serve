@@ -181,13 +181,30 @@ public sealed class OpenAiMediaService : IDisposable
         if (!float.IsFinite(energyScale) || energyScale <= 0f)
             throw new ArgumentOutOfRangeException(nameof(request), "Speech 'energy_scale' must be finite and positive.");
 
+        byte[]? refWav = null;
+        if (!string.IsNullOrWhiteSpace(request.ReferenceAudioB64))
+        {
+            try
+            {
+                refWav = Convert.FromBase64String(request.ReferenceAudioB64.Trim());
+            }
+            catch (FormatException ex)
+            {
+                throw new ArgumentException("Field 'reference_audio_b64' is not valid base64.", nameof(request), ex);
+            }
+        }
+
         string voice = ResolveVoiceName(request.Voice, _synthesizer);
         var synthOptions = new TtsSynthesisOptions
         {
             Voice = voice,
             Speed = speed,
             PitchScale = pitchScale,
-            EnergyScale = energyScale
+            EnergyScale = energyScale,
+            Instructions = string.IsNullOrWhiteSpace(request.Instructions) ? null : request.Instructions.Trim(),
+            Locale = string.IsNullOrWhiteSpace(request.Locale) ? null : request.Locale.Trim(),
+            ReferenceAudioWav = refWav,
+            ReferenceText = string.IsNullOrWhiteSpace(request.ReferenceText) ? null : request.ReferenceText.Trim()
         };
 
         await _ttsLock.WaitAsync(cancellationToken).ConfigureAwait(false);

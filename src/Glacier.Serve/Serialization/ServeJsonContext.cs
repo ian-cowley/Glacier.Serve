@@ -310,6 +310,10 @@ public sealed class OpenAiSpeechRequest
     [JsonPropertyName("response_format")] public string? ResponseFormat { get; set; }
     [JsonPropertyName("pitch_scale")] public float? PitchScale { get; set; }
     [JsonPropertyName("energy_scale")] public float? EnergyScale { get; set; }
+    [JsonPropertyName("instructions")] public string? Instructions { get; set; }
+    [JsonPropertyName("locale")] public string? Locale { get; set; }
+    [JsonPropertyName("reference_audio_b64")] public string? ReferenceAudioB64 { get; set; }
+    [JsonPropertyName("reference_text")] public string? ReferenceText { get; set; }
 }
 
 public sealed class OpenAiTranscriptionResponse
