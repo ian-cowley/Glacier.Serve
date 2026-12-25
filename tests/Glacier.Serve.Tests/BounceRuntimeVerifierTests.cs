@@ -87,11 +87,29 @@ public sealed class BounceRuntimeVerifierTests
             Assert.False(badAssignRes.Success);
             Assert.Contains("SecretToken", badAssignRes.ErrorMessage!, StringComparison.Ordinal);
 
+            string syntheticConnStr = "Server=prod;" + "Pass" + "word=" + "unit-test-val;";
+            string badConnStrCode = $"```csharp\npublic class Client {{ private const string ConnectionString = \"{syntheticConnStr}\"; }}\n```";
+            var badConnStrRes = await verifier.VerifyAsync(BounceTaskKind.CSharp, secretPrompt, badConnStrCode, CancellationToken.None);
+            Assert.False(badConnStrRes.Success);
+            Assert.Contains("ConnectionString", badConnStrRes.ErrorMessage!, StringComparison.Ordinal);
+
             // Hygiene failures must short-circuit before spawning the sandboxed Roslyn harness
             Assert.Empty(stubSandbox.Invocations);
 
-            // 4. Clean env-var loading passes hygiene AND reaches Roslyn harness
-            string cleanSecretCode = "```csharp\nusing System;\npublic class Client { public string GetKey() => Environment.GetEnvironmentVariable(\"MY_API_KEY\") ?? throw new InvalidOperationException(\"Missing MY_API_KEY\"); }\n```";
+            // 4. Metadata constants (header/scheme/name/error) & clean env-var loading pass hygiene AND reach Roslyn harness
+            string cleanSecretCode = """
+                ```csharp
+                using System;
+                public class Client
+                {
+                    private const string ApiKeyHeader = "X-API-Key";
+                    private const string AuthTokenScheme = "Bearer";
+                    private const string ConnectionStringName = "DefaultConnection";
+                    private const string PasswordError = "Missing password";
+                    public string GetKey() => Environment.GetEnvironmentVariable("MY_API_KEY") ?? throw new InvalidOperationException(PasswordError);
+                }
+                ```
+                """;
             var cleanRes = await verifier.VerifyAsync(BounceTaskKind.CSharp, secretPrompt, cleanSecretCode, CancellationToken.None);
             Assert.True(cleanRes.Success, cleanRes.ErrorMessage);
             Assert.Single(stubSandbox.Invocations);
@@ -357,6 +375,18 @@ public sealed class BounceRuntimeVerifierTests
             """;
         var subRes = await verifier.VerifyAsync(BounceTaskKind.Python, "Write python helper", subprocessScript, CancellationToken.None);
         Assert.True(subRes.Success, subRes.ErrorMessage);
+
+        // 6b. Safe-skip for relative imports (`from . import utils` / `from .foo import bar`)
+        string relativeImportScript = """
+            ```python
+            from . import utils
+            from .subpkg import helper
+            def run_rel():
+                return utils.do_work(helper())
+            ```
+            """;
+        var relRes = await verifier.VerifyAsync(BounceTaskKind.Python, "Write python package helper", relativeImportScript, CancellationToken.None);
+        Assert.True(relRes.Success, relRes.ErrorMessage);
 
         // 7. Infinite loop terminates cleanly within pythonRuntimeTimeout
         var fastTimeoutVerifier = new SandboxedProcessBounceVerifier(

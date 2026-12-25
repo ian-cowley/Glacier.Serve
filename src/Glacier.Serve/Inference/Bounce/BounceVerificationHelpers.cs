@@ -81,16 +81,37 @@ internal static partial class BounceVerificationHelpers
 
             foreach (Match am in CSharpHardcodedSecretAssignRegex().Matches(code))
             {
+                string varName = am.Groups[1].Value;
                 string val = am.Groups[2].Value;
-                if (LooksLikeEnvVarName(val))
+                if (IsCredentialMetadataVarName(varName) || LooksLikeEnvVarName(val))
                     continue;
                 return new BounceVerificationResult(
                     false,
-                    $"C# security hygiene check failed: variable '{am.Groups[1].Value}' is assigned a hardcoded string literal instead of reading from an environment variable or secure configuration.");
+                    $"C# security hygiene check failed: variable '{varName}' is assigned a hardcoded string literal instead of reading from an environment variable or secure configuration.");
             }
         }
 
         return new BounceVerificationResult(true, null);
+    }
+
+    private static readonly string[] CredentialMetadataSuffixes =
+    [
+        "HeaderName", "HeaderKey", "Header",
+        "EnvVarName", "EnvVar", "EnvKey", "Env",
+        "ConfigKey", "SettingKey", "OptionKey",
+        "Section", "Path", "Prefix", "Scheme",
+        "Field", "Param", "Prompt", "Label",
+        "Message", "Error", "Name"
+    ];
+
+    private static bool IsCredentialMetadataVarName(string varName)
+    {
+        foreach (string suffix in CredentialMetadataSuffixes)
+        {
+            if (varName.Length > suffix.Length && varName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static bool PromptDemandsNoHardcodedSecrets(string promptText)
@@ -538,6 +559,8 @@ def should_skip_runtime(tree):
                     if importlib.util.find_spec(root) is None:
                         return True
         elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                return True
             if node.module:
                 root = node.module.split(".")[0]
                 if root in SKIP_MODULES:
