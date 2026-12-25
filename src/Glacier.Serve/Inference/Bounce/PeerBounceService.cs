@@ -51,17 +51,22 @@ public sealed record BounceCompletionResult(
 /// </summary>
 public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private readonly string? _harnessExePath;
+    private readonly string? _dxcExePath;
     private readonly ISandboxExecutor _sandbox;
     private readonly string _pythonExe;
     private readonly bool _isCustomPythonExe;
     private readonly string _nodeExe;
     private readonly TimeSpan _harnessTimeout;
     private readonly TimeSpan _scriptTimeout;
+    private readonly TimeSpan _pythonRuntimeTimeout;
     private readonly long? _memoryLimitBytes;
     private readonly int? _maxProcesses;
     private readonly bool _allowNetwork;
     private readonly bool _enableNamespaceIsolation;
+    private readonly bool _enableRuntimeTests;
 
     [GeneratedRegex(@"```([^\r\n`]*)\r?\n(.*?)```", RegexOptions.Singleline)]
     private static partial Regex FencedCodeBlockRegex();
@@ -115,6 +120,32 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         return null;
     }
 
+    public static string? ResolveDefaultDxcPath()
+    {
+        string exeName = OperatingSystem.IsWindows() ? "dxc.exe" : "dxc";
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                try
+                {
+                    string candidate = Path.Combine(dir, exeName);
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+                catch (ArgumentException)
+                {
+                }
+            }
+        }
+        return null;
+    }
+
+    public string? HarnessExePath => _harnessExePath;
+    public string? DxcExePath => _dxcExePath;
+    public bool EnableRuntimeTests => _enableRuntimeTests;
+    public TimeSpan PythonRuntimeTimeout => _pythonRuntimeTimeout;
     public ISandboxExecutor SandboxExecutor => _sandbox;
     public string? LastIsolationMechanism { get; private set; }
     public TimeSpan? LastStartupLatency { get; private set; }
@@ -129,9 +160,13 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         long? memoryLimitBytes = null,
         int? maxProcesses = null,
         bool allowNetwork = false,
-        bool enableNamespaceIsolation = true)
+        bool enableNamespaceIsolation = true,
+        bool enableRuntimeTests = true,
+        TimeSpan? pythonRuntimeTimeout = null,
+        string? dxcExe = null)
     {
         _harnessExePath = string.IsNullOrWhiteSpace(harnessExePath) ? null : harnessExePath;
+        _dxcExePath = string.IsNullOrWhiteSpace(dxcExe) ? null : dxcExe;
         _sandbox = sandboxExecutor ?? new OsProcessSandbox();
         _pythonExe = string.IsNullOrWhiteSpace(pythonExe) ? "python" : pythonExe;
         _isCustomPythonExe = !string.Equals(_pythonExe, "python", StringComparison.OrdinalIgnoreCase) &&
@@ -139,10 +174,12 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         _nodeExe = string.IsNullOrWhiteSpace(nodeExe) ? "node" : nodeExe;
         _harnessTimeout = harnessTimeout ?? TimeSpan.FromSeconds(15);
         _scriptTimeout = scriptTimeout ?? TimeSpan.FromSeconds(8);
+        _pythonRuntimeTimeout = pythonRuntimeTimeout ?? TimeSpan.FromSeconds(4);
         _memoryLimitBytes = memoryLimitBytes;
         _maxProcesses = maxProcesses;
         _allowNetwork = allowNetwork;
         _enableNamespaceIsolation = enableNamespaceIsolation;
+        _enableRuntimeTests = enableRuntimeTests;
     }
 
     public async Task<BounceVerificationResult> VerifyAsync(
@@ -167,6 +204,9 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
                 string? code = ExtractCodeBlock(completionText, "csharp", "cs");
                 if (string.IsNullOrWhiteSpace(code))
                     return new BounceVerificationResult(false, "Missing ```csharp code block.");
+                var hygiene = BounceVerificationHelpers.ValidateCSharpHygiene(promptText, code);
+                if (!hygiene.Success)
+                    return hygiene;
                 if (string.IsNullOrWhiteSpace(_harnessExePath))
                     return new BounceVerificationResult(false, "C# compiler verification harness is not configured.");
                 if (!File.Exists(_harnessExePath))
@@ -179,19 +219,25 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
                 string? code = ExtractCodeBlock(completionText, "hlsl", "fx");
                 if (string.IsNullOrWhiteSpace(code))
                     return new BounceVerificationResult(false, "Missing ```hlsl code block.");
-                if (string.IsNullOrWhiteSpace(_harnessExePath))
-                    return new BounceVerificationResult(false, "HLSL compiler verification harness is not configured.");
-                if (!File.Exists(_harnessExePath))
-                    return new BounceVerificationResult(false, $"HLSL compiler verification harness was not found at '{_harnessExePath}'.");
                 string entry = DetectHlslEntry(code);
-                return await RunHarnessAsync("--verify-hlsl", code, ".hlsl", ["cs_6_6", entry], ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(_harnessExePath))
+                {
+                    if (!File.Exists(_harnessExePath))
+                        return new BounceVerificationResult(false, $"HLSL compiler verification harness was not found at '{_harnessExePath}'.");
+                    return await RunHarnessAsync("--verify-hlsl", code, ".hlsl", ["cs_6_6", entry], ct).ConfigureAwait(false);
+                }
+                if (!string.IsNullOrWhiteSpace(_dxcExePath))
+                {
+                    return await RunDirectDxcAsync(code, entry, ct).ConfigureAwait(false);
+                }
+                return new BounceVerificationResult(false, "HLSL compiler verification harness is not configured.");
             }
 
             case BounceTaskKind.HtmlJs:
                 return await VerifyHtmlJsAsync(completionText, ct).ConfigureAwait(false);
 
             case BounceTaskKind.Python:
-                return await VerifyPythonSyntaxAsync(completionText, ct).ConfigureAwait(false);
+                return await VerifyPythonAsync(promptText, completionText, ct).ConfigureAwait(false);
 
             default:
                 return new BounceVerificationResult(true, null);
@@ -354,9 +400,17 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
                 return new BounceVerificationResult(false, "Missing ```html single-file document.");
         }
 
-        if (!html.Contains("</html>", StringComparison.OrdinalIgnoreCase))
-            return new BounceVerificationResult(false, "HTML output appears truncated (missing closing </html> tag). Make the implementation more concise so it finishes completely.");
+        // 1. HTML structure & balanced structural tags
+        var htmlCheck = BounceVerificationHelpers.ValidateHtmlStructure(html);
+        if (!htmlCheck.Success)
+            return htmlCheck;
 
+        // 2. Pure-C# CSS validator across all <style> blocks
+        var cssCheck = BounceVerificationHelpers.ValidateCssBlocks(html);
+        if (!cssCheck.Success)
+            return cssCheck;
+
+        // 3. JavaScript syntax (all <script> blocks + inline event handlers) via sandboxed node --check
         var scriptMatches = ScriptBlockRegex().Matches(html);
         if (scriptMatches.Count == 0)
             return new BounceVerificationResult(false, "HTML document is missing a closed <script>...</script> block.");
@@ -375,14 +429,22 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
             sb.AppendLine(sm.Groups[2].Value);
         }
 
-        if (jsBlockCount == 0)
+        string inlineHandlersJs = BounceVerificationHelpers.ExtractInlineEventHandlersAsJs(html);
+        string combinedJsForDom = sb.ToString();
+        if (!string.IsNullOrWhiteSpace(inlineHandlersJs))
+        {
+            sb.AppendLine(inlineHandlersJs);
+            combinedJsForDom = combinedJsForDom + "\n" + inlineHandlersJs;
+        }
+
+        if (jsBlockCount == 0 && string.IsNullOrWhiteSpace(inlineHandlersJs))
             return new BounceVerificationResult(true, null);
 
         string tempDir = CreateIsolatedTempDir();
         string tmpJs = Path.Combine(tempDir, hasModule ? "check.mjs" : "check.js");
         try
         {
-            await File.WriteAllTextAsync(tmpJs, sb.ToString(), Encoding.UTF8, ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(tmpJs, sb.ToString(), Utf8NoBom, ct).ConfigureAwait(false);
             var res = await RunSandboxedAsync(_nodeExe, ["--check", tmpJs], tempDir, _scriptTimeout, ct).ConfigureAwait(false);
             if (!OperatingSystem.IsWindows()
                 && _enableNamespaceIsolation
@@ -402,9 +464,15 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
             if (res.ExitCode != 0)
             {
                 string err = string.IsNullOrWhiteSpace(res.StandardError) ? "JavaScript syntax error in <script> block." : res.StandardError.Trim();
-                if (err.Length > 400) err = err[..400];
+                if (err.Length > 800) err = err[..800];
                 return new BounceVerificationResult(false, $"Node --check failed: {err}");
             }
+
+            // 4. Static DOM ID cross-reference check (document.getElementById / querySelector('#id'))
+            var domCheck = BounceVerificationHelpers.ValidateDomIdReferences(html, combinedJsForDom);
+            if (!domCheck.Success)
+                return domCheck;
+
             return new BounceVerificationResult(true, null);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -421,7 +489,7 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         }
     }
 
-    private async Task<BounceVerificationResult> VerifyPythonSyntaxAsync(string text, CancellationToken ct)
+    private async Task<BounceVerificationResult> VerifyPythonAsync(string promptText, string text, CancellationToken ct)
     {
         string? code = ExtractCodeBlock(text, "python", "py");
         if (string.IsNullOrWhiteSpace(code))
@@ -431,17 +499,19 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         string tmpPy = Path.Combine(tempDir, "check.py");
         try
         {
-            await File.WriteAllTextAsync(tmpPy, code, Encoding.UTF8, ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(tmpPy, code, Utf8NoBom, ct).ConfigureAwait(false);
+            string resolvedPython = _pythonExe;
             SandboxExecutionResult res;
             try
             {
-                res = await RunSandboxedAsync(_pythonExe, ["-m", "py_compile", tmpPy], tempDir, _scriptTimeout, ct).ConfigureAwait(false);
+                res = await RunSandboxedAsync(resolvedPython, ["-m", "py_compile", tmpPy], tempDir, _scriptTimeout, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (!OperatingSystem.IsWindows()
                                        && string.Equals(_pythonExe, "python", StringComparison.Ordinal)
                                        && (ex is Win32Exception or FileNotFoundException or InvalidOperationException))
             {
-                res = await RunSandboxedAsync("python3", ["-m", "py_compile", tmpPy], tempDir, _scriptTimeout, ct).ConfigureAwait(false);
+                resolvedPython = "python3";
+                res = await RunSandboxedAsync(resolvedPython, ["-m", "py_compile", tmpPy], tempDir, _scriptTimeout, ct).ConfigureAwait(false);
             }
 
             if (res.TimedOut)
@@ -451,9 +521,44 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
             if (res.ExitCode != 0)
             {
                 string err = string.IsNullOrWhiteSpace(res.StandardError) ? "Python syntax error." : res.StandardError.Trim();
-                if (err.Length > 400) err = err[..400];
+                if (err.Length > 800) err = err[..800];
                 return new BounceVerificationResult(false, $"Python py_compile failed: {err}");
             }
+
+            if (!_enableRuntimeTests)
+                return new BounceVerificationResult(true, null);
+
+            // Stage B: Sandboxed runtime & generic test verification (AST-filtered, 4s timeout, no network, memory limit)
+            string runnerPy = Path.Combine(tempDir, "_glacier_verify_runner.py");
+            string promptFile = Path.Combine(tempDir, "prompt.txt");
+            await File.WriteAllTextAsync(runnerPy, BounceVerificationHelpers.PythonRuntimeVerifierScript, Utf8NoBom, ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(promptFile, promptText ?? string.Empty, Utf8NoBom, ct).ConfigureAwait(false);
+
+            long runtimeMemLimit = _memoryLimitBytes ?? (512L * 1024 * 1024);
+            var runtimeRes = await RunSandboxedAsync(
+                resolvedPython,
+                ["-I", "-B", runnerPy, tmpPy, promptFile],
+                tempDir,
+                _pythonRuntimeTimeout,
+                ct,
+                memoryLimitBytesOverride: runtimeMemLimit,
+                allowNetworkOverride: false).ConfigureAwait(false);
+
+            if (runtimeRes.TimedOut)
+            {
+                return new BounceVerificationResult(false, $"Python runtime verification timed out after {_pythonRuntimeTimeout.TotalMilliseconds:F0} ms (possible infinite loop or excessive work).");
+            }
+            if (runtimeRes.ExitCode != 0)
+            {
+                string err = !string.IsNullOrWhiteSpace(runtimeRes.StandardError)
+                    ? runtimeRes.StandardError.Trim()
+                    : !string.IsNullOrWhiteSpace(runtimeRes.StandardOutput)
+                        ? runtimeRes.StandardOutput.Trim()
+                        : "Python runtime verification failed.";
+                if (err.Length > 1000) err = err[..1000];
+                return new BounceVerificationResult(false, err);
+            }
+
             return new BounceVerificationResult(true, null);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -774,7 +879,7 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         string tmp = Path.Combine(tempDir, $"verify{ext}");
         try
         {
-            await File.WriteAllTextAsync(tmp, code, Encoding.UTF8, ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(tmp, code, Utf8NoBom, ct).ConfigureAwait(false);
             var args = new List<string> { flag, tmp };
             if (extraArgs != null) args.AddRange(extraArgs);
 
@@ -803,7 +908,7 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
                 if (string.IsNullOrWhiteSpace(detail)) detail = res.StandardError;
             }
             if (string.IsNullOrWhiteSpace(detail)) detail = "Compiler verification failed.";
-            if (detail.Length > 500) detail = detail[..500];
+            if (detail.Length > 1200) detail = detail[..1200];
             return new BounceVerificationResult(false, detail.Trim());
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -820,13 +925,56 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         }
     }
 
+    private async Task<BounceVerificationResult> RunDirectDxcAsync(string code, string entry, CancellationToken ct)
+    {
+        string tempDir = CreateIsolatedTempDir();
+        string tmpHlsl = Path.Combine(tempDir, "shader.hlsl");
+        string tmpOut = Path.Combine(tempDir, "shader.dxil");
+        try
+        {
+            await File.WriteAllTextAsync(tmpHlsl, code, Utf8NoBom, ct).ConfigureAwait(false);
+            var res = await RunSandboxedAsync(
+                _dxcExePath!,
+                ["-T", "cs_6_6", "-E", entry, "-Fo", tmpOut, tmpHlsl],
+                tempDir,
+                _harnessTimeout,
+                ct).ConfigureAwait(false);
+            if (res.TimedOut)
+                return new BounceVerificationResult(false, $"DXC HLSL compilation timed out after {_harnessTimeout.TotalMilliseconds:F0} ms.");
+            if (res.ExitCode == 0)
+                return new BounceVerificationResult(true, null);
+
+            string detail = !string.IsNullOrWhiteSpace(res.StandardError)
+                ? res.StandardError.Trim()
+                : !string.IsNullOrWhiteSpace(res.StandardOutput)
+                    ? res.StandardOutput.Trim()
+                    : "DXC HLSL compilation failed.";
+            if (detail.Length > 1200) detail = detail[..1200];
+            return new BounceVerificationResult(false, $"DXC failed (entry={entry}, profile=cs_6_6): {detail}");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new BounceVerificationResult(false, $"Failed to launch DXC compiler '{_dxcExePath}': {ex.Message}");
+        }
+        finally
+        {
+            CleanupTempDir(tempDir);
+        }
+    }
+
     private async Task<SandboxExecutionResult> RunSandboxedAsync(
         string executable,
         IReadOnlyList<string> args,
         string workingDirectory,
         TimeSpan timeout,
         CancellationToken ct,
-        bool? enableNamespaceIsolationOverride = null)
+        bool? enableNamespaceIsolationOverride = null,
+        long? memoryLimitBytesOverride = null,
+        bool? allowNetworkOverride = null)
     {
         var options = new SandboxOptions
         {
@@ -834,8 +982,8 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
             Arguments = args,
             WorkingDirectory = workingDirectory,
             Timeout = timeout,
-            MemoryLimitBytes = _memoryLimitBytes,
-            AllowNetwork = _allowNetwork,
+            MemoryLimitBytes = memoryLimitBytesOverride ?? _memoryLimitBytes,
+            AllowNetwork = allowNetworkOverride ?? _allowNetwork,
             MaxProcesses = _maxProcesses,
             EnableNamespaceIsolation = enableNamespaceIsolationOverride ?? _enableNamespaceIsolation
         };
@@ -956,8 +1104,10 @@ public sealed partial class PeerBounceService
         _criticEndpoint = string.IsNullOrWhiteSpace(criticEndpoint) ? null : criticEndpoint.TrimEnd('/');
         _compilerBounceEnabled = compilerBounceEnabled;
         _maxRepairs = Math.Clamp(maxRepairs, 0, 3);
-        _criticTimeout = criticTimeout ?? TimeSpan.FromSeconds(18);
+        _criticTimeout = criticTimeout ?? TimeSpan.FromSeconds(45);
     }
+
+    public TimeSpan CriticTimeout => _criticTimeout;
 
     public BounceStatusResponse GetStatus() => new()
     {
@@ -1082,9 +1232,8 @@ public sealed partial class PeerBounceService
         }
 
         // Stage 2: Local Generic Verifier + Up to _maxRepairs Auto-Repair Turns
-        int effectiveMaxRepairs = (kind == BounceTaskKind.HtmlJs && (maxTokens >= 1500 || messageArray.Length > 2))
-            ? Math.Min(1, _maxRepairs)
-            : _maxRepairs;
+        int effectiveMaxRepairs = _maxRepairs;
+        int assistantContextCap = kind == BounceTaskKind.HtmlJs ? 8000 : 4000;
         int repairsUsed = 0;
         for (int attempt = 0; attempt <= effectiveMaxRepairs; attempt++)
         {
@@ -1106,9 +1255,14 @@ public sealed partial class PeerBounceService
             Interlocked.Increment(ref _repairAttempts);
 
             string? criticHint = null;
-            if (attempt == 1 && _criticEndpoint != null)
+            if (_criticEndpoint != null)
             {
-                criticHint = await TryFetchCriticRepairHintAsync(kind, verify.ErrorMessage ?? "Verification failed", ct).ConfigureAwait(false);
+                criticHint = await TryFetchCriticRepairHintAsync(
+                    kind,
+                    userPrompt,
+                    currentText,
+                    verify.ErrorMessage ?? "Verification failed",
+                    ct).ConfigureAwait(false);
             }
 
             var repairPrompt = new StringBuilder();
@@ -1119,7 +1273,7 @@ public sealed partial class PeerBounceService
 
             var repairMessages = new List<ChatMessage>(workingMessages)
             {
-                new() { Role = "assistant", Content = currentText.Length > 2400 ? currentText[..2400] : currentText },
+                new() { Role = "assistant", Content = currentText.Length > assistantContextCap ? currentText[..assistantContextCap] : currentText },
                 new() { Role = "user", Content = repairPrompt.ToString() }
             };
 
@@ -1191,17 +1345,38 @@ public sealed partial class PeerBounceService
         }
     }
 
-    private async Task<string?> TryFetchCriticRepairHintAsync(BounceTaskKind kind, string errorMessage, CancellationToken ct)
+    private async Task<string?> TryFetchCriticRepairHintAsync(
+        BounceTaskKind kind,
+        string userPrompt,
+        string failingResponse,
+        string errorMessage,
+        CancellationToken ct)
     {
         try
         {
             string criticModel = await ResolveModelIdAsync(_criticEndpoint!, isCritic: true, null, ct).ConfigureAwait(false);
+            string promptExcerpt = userPrompt.Length > 1200 ? userPrompt[..1200] + "\n...[truncated]" : userPrompt;
+            string codeExcerpt = failingResponse.Length > 4000 ? failingResponse[..4000] + "\n...[truncated]" : failingResponse;
+            string errExcerpt = errorMessage.Length > 1000 ? errorMessage[..1000] : errorMessage;
+
+            var userMsg = new StringBuilder();
+            userMsg.AppendLine($"Task kind: {kind}");
+            if (!string.IsNullOrWhiteSpace(promptExcerpt))
+            {
+                userMsg.AppendLine("Prompt:");
+                userMsg.AppendLine(promptExcerpt);
+            }
+            userMsg.AppendLine("Failing response:");
+            userMsg.AppendLine(codeExcerpt);
+            userMsg.AppendLine("Verifier error:");
+            userMsg.AppendLine(errExcerpt);
+
             var msgs = new ChatMessage[]
             {
-                new() { Role = "system", Content = "In 2 concise sentences, explain the exact compiler/syntax fix needed for this error. No filler." },
-                new() { Role = "user", Content = $"Task kind: {kind}\nError: {errorMessage}" }
+                new() { Role = "system", Content = "You are a concise compiler/runtime code reviewer. In 2-4 crisp bullet points, pinpoint the exact bug in the failing code and the minimal fix needed to pass verification. No filler." },
+                new() { Role = "user", Content = userMsg.ToString() }
             };
-            var resp = await CallEndpointAsync(_criticEndpoint!, criticModel, msgs, 0.0, 100, disableThinking: true, timeout: _criticTimeout, ct).ConfigureAwait(false);
+            var resp = await CallEndpointAsync(_criticEndpoint!, criticModel, msgs, 0.0, 220, disableThinking: true, timeout: _criticTimeout, ct).ConfigureAwait(false);
             string clean = StripThinkTags(resp.Content);
             return string.IsNullOrWhiteSpace(clean) ? null : clean;
         }
