@@ -513,4 +513,157 @@ public sealed class BounceRuntimeVerifierTests
         Assert.NotNull(assistantRepairCtx);
         Assert.Contains("</html>", assistantRepairCtx, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task FinalAnswer_RejectsMarkdownWrappers_AndAcceptsPlainText()
+    {
+        var verifier = new SandboxedProcessBounceVerifier(harnessExePath: null);
+
+        foreach (string bad in new[]
+        {
+            "Reasoning...\nFINAL_ANSWER: **18**",
+            "Reasoning...\nFINAL_ANSWER: 18**",
+            "Reasoning...\n**FINAL_ANSWER: 95/291**",
+            "Reasoning...\nFINAL_ANSWER: *610*",
+            "Reasoning...\nFINAL_ANSWER: `18`"
+        })
+        {
+            var res = await verifier.VerifyAsync(BounceTaskKind.FinalAnswer, "Solve and end with FINAL_ANSWER:", bad, CancellationToken.None);
+            Assert.False(res.Success, $"Expected markdown-wrapped answer to fail: {bad}");
+            Assert.Equal("FINAL_ANSWER value must be plain text without markdown formatting (*, **, or backticks).", res.ErrorMessage);
+        }
+
+        foreach (string good in new[]
+        {
+            "Reasoning...\nFINAL_ANSWER: 18",
+            "Reasoning...\nFINAL_ANSWER: 95/291",
+            "Reasoning...\nFINAL_ANSWER: 2*x + 1"
+        })
+        {
+            var res = await verifier.VerifyAsync(BounceTaskKind.FinalAnswer, "Solve and end with FINAL_ANSWER:", good, CancellationToken.None);
+            Assert.True(res.Success, $"Expected plain answer to pass: {good} ({res.ErrorMessage})");
+        }
+    }
+
+    [Fact]
+    public void ClassifyRequest_HandlesGenericBpyCssAndJsPrompts()
+    {
+        Assert.Equal(
+            BounceTaskKind.Python,
+            PeerBounceService.ClassifyRequest([new ChatMessage { Role = "user", Content = "Write a Blender bpy script that creates a torus." }], 1024));
+
+        Assert.Equal(
+            BounceTaskKind.HtmlJs,
+            PeerBounceService.ClassifyRequest([new ChatMessage { Role = "user", Content = "Build an HTML page with CSS styling and JS interactivity." }], 1024));
+
+        Assert.Equal(
+            BounceTaskKind.HtmlJs,
+            PeerBounceService.ClassifyRequest([new ChatMessage { Role = "user", Content = "Create an HTML dashboard with inline CSS layout." }], 1024));
+    }
+
+    [Fact]
+    public async Task PeerBounceService_VerifyFirstMode_SkipsUpfrontCriticOnPass_AndConsultsCriticOnlyOnFailure()
+    {
+        int criticCalls = 0;
+        int primaryCalls = 0;
+        string[] primaryReplies =
+        [
+            "Working cleanly.\nFINAL_ANSWER: 18",
+            "Working...\nFINAL_ANSWER: 18**",
+            "Fixed plain text.\nFINAL_ANSWER: 18"
+        ];
+
+        var handler = new StubHttpHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/v1/models")
+            {
+                string modelId = req.RequestUri.Host.Contains("critic", StringComparison.Ordinal) ? "mock-critic" : "mock-primary";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"object\":\"list\",\"data\":[{{\"id\":\"{modelId}\"}}]}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            string body = await req.Content!.ReadAsStringAsync(ct);
+            if (req.RequestUri!.Host.Contains("critic", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref criticCalls);
+                Assert.Contains("Verifier error:", body, StringComparison.Ordinal);
+                var cResp = new ChatCompletionResponse
+                {
+                    Id = "c",
+                    Created = 1,
+                    Model = "mock-critic",
+                    Choices = [new ChatChoice { Index = 0, Message = new ChatMessage { Role = "assistant", Content = "- Remove trailing ** from FINAL_ANSWER." }, FinishReason = "stop" }],
+                    Usage = new ChatUsage { PromptTokens = 10, CompletionTokens = 10, TotalTokens = 20 }
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(cResp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+                };
+            }
+
+            int idx = Interlocked.Increment(ref primaryCalls) - 1;
+            var pResp = new ChatCompletionResponse
+            {
+                Id = $"p-{idx}",
+                Created = 1,
+                Model = "mock-primary",
+                Choices = [new ChatChoice { Index = 0, Message = new ChatMessage { Role = "assistant", Content = primaryReplies[idx] }, FinishReason = "stop" }],
+                Usage = new ChatUsage { PromptTokens = 20, CompletionTokens = 20, TotalTokens = 40 }
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(pResp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        var verifier = new SandboxedProcessBounceVerifier(harnessExePath: null);
+        var bounce = new PeerBounceService(
+            http,
+            verifier,
+            primaryEndpoint: "http://mock-primary.local:18080",
+            criticEndpoint: "http://mock-critic.local:18081",
+            compilerBounceEnabled: true,
+            maxRepairs: 2,
+            verifyFirst: true);
+
+        Assert.True(bounce.VerifyFirst);
+        Assert.True(bounce.GetStatus().VerifyFirst);
+
+        string longReasoningPrompt = "Compute the exact integer answer for this multi-step quantitative reasoning problem carefully and conclude with a line starting with FINAL_ANSWER: followed by the integer.";
+
+        // 1. First draft passes verification -> ZERO critic calls!
+        var firstPass = await bounce.CompleteAsync(
+            [new ChatMessage { Role = "user", Content = longReasoningPrompt }],
+            requestedModel: null,
+            temperature: 0.0,
+            maxTokens: 512,
+            CancellationToken.None);
+        Assert.Equal(0, firstPass.RepairsUsed);
+        Assert.False(firstPass.CriticAssisted);
+        Assert.Equal(0, criticCalls);
+        Assert.Equal(1, primaryCalls);
+
+        // 2. First draft fails verification (FINAL_ANSWER: 18**) -> lazy critic called ONCE on repair, then passes!
+        var repaired = await bounce.CompleteAsync(
+            [new ChatMessage { Role = "user", Content = longReasoningPrompt }],
+            requestedModel: null,
+            temperature: 0.0,
+            maxTokens: 512,
+            CancellationToken.None);
+        Assert.Equal(1, repaired.RepairsUsed);
+        Assert.True(repaired.CriticAssisted);
+        Assert.Equal(1, criticCalls);
+        Assert.Equal(3, primaryCalls);
+        Assert.Contains("FINAL_ANSWER: 18", repaired.Content, StringComparison.Ordinal);
+        Assert.DoesNotContain("**", repaired.Content, StringComparison.Ordinal);
+
+        var status = bounce.GetStatus();
+        Assert.True(status.VerifyFirst);
+        Assert.Equal(1, status.CriticAssistedRequests);
+        Assert.Equal(1, status.VerifierFirstPassOk);
+        Assert.Equal(1, status.RepairsSucceeded);
+    }
 }
