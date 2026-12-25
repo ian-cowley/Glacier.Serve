@@ -218,6 +218,7 @@ public sealed class BounceStatusResponse
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? CriticEndpoint { get; init; }
     [JsonPropertyName("compiler_bounce_enabled")] public bool CompilerBounceEnabled { get; init; }
+    [JsonPropertyName("verify_first")] public bool VerifyFirst { get; init; }
     [JsonPropertyName("max_repairs")] public int MaxRepairs { get; init; }
     [JsonPropertyName("total_requests")] public long TotalRequests { get; init; }
     [JsonPropertyName("bypassed_requests")] public long BypassedRequests { get; init; }

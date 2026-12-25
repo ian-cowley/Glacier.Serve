@@ -344,9 +344,22 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
 
     private static BounceVerificationResult VerifyFinalAnswer(string text)
     {
-        var m = FinalAnswerRegex().Match(text);
-        if (!m.Success || string.IsNullOrWhiteSpace(m.Groups[1].Value))
+        var matches = FinalAnswerRegex().Matches(text);
+        if (matches.Count == 0)
             return new BounceVerificationResult(false, "Response truncated or missing required `FINAL_ANSWER: <value>` line.");
+
+        string val = matches[^1].Groups[1].Value.Trim();
+        if (string.IsNullOrWhiteSpace(val))
+            return new BounceVerificationResult(false, "Response truncated or missing required `FINAL_ANSWER: <value>` line.");
+
+        if (val.StartsWith('*') ||
+            val.EndsWith('*') ||
+            val.Contains("**", StringComparison.Ordinal) ||
+            val.Contains('`', StringComparison.Ordinal))
+        {
+            return new BounceVerificationResult(false, "FINAL_ANSWER value must be plain text without markdown formatting (*, **, or backticks).");
+        }
+
         return new BounceVerificationResult(true, null);
     }
 
@@ -1062,6 +1075,12 @@ public sealed partial class PeerBounceService
     [GeneratedRegex(@"\bdef\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\(")]
     private static partial Regex PythonDefRegex();
 
+    [GeneratedRegex(@"\bbpy\b")]
+    private static partial Regex PythonBpyWordRegex();
+
+    [GeneratedRegex(@"\bjs\b")]
+    private static partial Regex HtmlJsWordRegex();
+
     [GeneratedRegex(@"<think>.*?</think>\s*", RegexOptions.Singleline)]
     private static partial Regex ThinkTagRegex();
 
@@ -1070,6 +1089,7 @@ public sealed partial class PeerBounceService
     private readonly string _primaryEndpoint;
     private readonly string? _criticEndpoint;
     private readonly bool _compilerBounceEnabled;
+    private readonly bool _verifyFirst;
     private readonly int _maxRepairs;
     private readonly TimeSpan _criticTimeout;
 
@@ -1092,7 +1112,8 @@ public sealed partial class PeerBounceService
         string? criticEndpoint = null,
         bool compilerBounceEnabled = true,
         int maxRepairs = 2,
-        TimeSpan? criticTimeout = null)
+        TimeSpan? criticTimeout = null,
+        bool verifyFirst = false)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(verifier);
@@ -1103,17 +1124,20 @@ public sealed partial class PeerBounceService
         _primaryEndpoint = primaryEndpoint.TrimEnd('/');
         _criticEndpoint = string.IsNullOrWhiteSpace(criticEndpoint) ? null : criticEndpoint.TrimEnd('/');
         _compilerBounceEnabled = compilerBounceEnabled;
+        _verifyFirst = verifyFirst;
         _maxRepairs = Math.Clamp(maxRepairs, 0, 3);
         _criticTimeout = criticTimeout ?? TimeSpan.FromSeconds(45);
     }
 
     public TimeSpan CriticTimeout => _criticTimeout;
+    public bool VerifyFirst => _verifyFirst;
 
     public BounceStatusResponse GetStatus() => new()
     {
         PrimaryEndpoint = _primaryEndpoint,
         CriticEndpoint = _criticEndpoint,
         CompilerBounceEnabled = _compilerBounceEnabled,
+        VerifyFirst = _verifyFirst,
         MaxRepairs = _maxRepairs,
         TotalRequests = Interlocked.Read(ref _totalRequests),
         BypassedRequests = Interlocked.Read(ref _bypassedRequests),
@@ -1145,7 +1169,15 @@ public sealed partial class PeerBounceService
         if (fullLower.Contains("consolidated episodic memory", StringComparison.Ordinal) ||
             fullLower.Contains("sleep memory", StringComparison.Ordinal) ||
             fullLower.Contains("recall the exact", StringComparison.Ordinal) ||
-            (userText.Length > 3200 && !lower.Contains("```", StringComparison.Ordinal) && !lower.Contains("csharp", StringComparison.Ordinal) && !lower.Contains("hlsl", StringComparison.Ordinal) && !lower.Contains("python", StringComparison.Ordinal) && !lower.Contains("html", StringComparison.Ordinal)))
+            (userText.Length > 3200 &&
+             !lower.Contains("```", StringComparison.Ordinal) &&
+             !lower.Contains("csharp", StringComparison.Ordinal) &&
+             !lower.Contains("hlsl", StringComparison.Ordinal) &&
+             !lower.Contains("python", StringComparison.Ordinal) &&
+             !lower.Contains("html", StringComparison.Ordinal) &&
+             !lower.Contains("css", StringComparison.Ordinal) &&
+             !lower.Contains("javascript", StringComparison.Ordinal) &&
+             !PythonBpyWordRegex().IsMatch(lower)))
         {
             return BounceTaskKind.Bypass;
         }
@@ -1159,11 +1191,25 @@ public sealed partial class PeerBounceService
         if (lower.Contains("csharp", StringComparison.Ordinal) || lower.Contains("c#", StringComparison.Ordinal) || lower.Contains(".net 10", StringComparison.Ordinal) || lower.Contains("vector256", StringComparison.Ordinal) || lower.Contains("roslyn", StringComparison.Ordinal) || lower.Contains("readonlyspan", StringComparison.Ordinal))
             return BounceTaskKind.CSharp;
 
-        if (lower.Contains("single-file html", StringComparison.Ordinal) || lower.Contains("html5", StringComparison.Ordinal) || lower.Contains("<!doctype html", StringComparison.Ordinal) || (lower.Contains("html", StringComparison.Ordinal) && lower.Contains("javascript", StringComparison.Ordinal)))
+        if (lower.Contains("single-file html", StringComparison.Ordinal) ||
+            lower.Contains("html5", StringComparison.Ordinal) ||
+            lower.Contains("<!doctype html", StringComparison.Ordinal) ||
+            (lower.Contains("html", StringComparison.Ordinal) &&
+             (lower.Contains("javascript", StringComparison.Ordinal) ||
+              lower.Contains("css", StringComparison.Ordinal) ||
+              lower.Contains("<script", StringComparison.Ordinal) ||
+              lower.Contains("<style", StringComparison.Ordinal) ||
+              HtmlJsWordRegex().IsMatch(lower))))
+        {
             return BounceTaskKind.HtmlJs;
+        }
 
-        if (lower.Contains("python", StringComparison.Ordinal) || PythonDefRegex().IsMatch(userText))
+        if (lower.Contains("python", StringComparison.Ordinal) ||
+            PythonBpyWordRegex().IsMatch(lower) ||
+            PythonDefRegex().IsMatch(userText))
+        {
             return BounceTaskKind.Python;
+        }
 
         if (userText.Contains("FINAL_ANSWER:", StringComparison.Ordinal))
             return BounceTaskKind.FinalAnswer;
@@ -1206,10 +1252,10 @@ public sealed partial class PeerBounceService
             }
         }
 
-        // Stage 1: Optional 35B Peer Architect Contract Brief (compact, graceful offline fallback)
+        // Stage 1: Optional Peer Architect Contract Brief (skipped in verify-first/lazy-critic mode)
         bool criticAssisted = false;
         string? peerBrief = null;
-        if (_criticEndpoint != null && ShouldConsultCritic(kind, userPrompt))
+        if (!_verifyFirst && _criticEndpoint != null && ShouldConsultCritic(kind, userPrompt))
         {
             peerBrief = await TryFetchCriticBriefAsync(kind, userPrompt, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(peerBrief))
@@ -1263,6 +1309,11 @@ public sealed partial class PeerBounceService
                     currentText,
                     verify.ErrorMessage ?? "Verification failed",
                     ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(criticHint) && !criticAssisted)
+                {
+                    criticAssisted = true;
+                    Interlocked.Increment(ref _criticAssistedRequests);
+                }
             }
 
             var repairPrompt = new StringBuilder();
