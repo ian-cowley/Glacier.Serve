@@ -220,6 +220,43 @@ public sealed class ContinuousBatchEngine : IDisposable
         int speculativeBatchThreshold,
         string? mtpSidecarPath,
         int maxWaitingQueueSize)
+        : this(
+            modelPath,
+            totalKvBlocks,
+            maxBatchSize,
+            maxSeqLen,
+            seed,
+            defaultReasoningLoopMinPeriod,
+            useGpu,
+            prefillChunkSize,
+            defaultMaxReasoningTokens,
+            kvCachePrecision,
+            enableSpeculativeDecoding,
+            maxDraftTokens,
+            speculativeBatchThreshold,
+            mtpSidecarPath,
+            maxWaitingQueueSize,
+            runnerOverride: null)
+    {
+    }
+
+    internal ContinuousBatchEngine(
+        string modelPath,
+        int totalKvBlocks,
+        int maxBatchSize,
+        int maxSeqLen,
+        int? seed,
+        int defaultReasoningLoopMinPeriod,
+        bool useGpu,
+        int prefillChunkSize,
+        int defaultMaxReasoningTokens,
+        KvCachePrecision kvCachePrecision,
+        bool enableSpeculativeDecoding,
+        int maxDraftTokens,
+        int speculativeBatchThreshold,
+        string? mtpSidecarPath,
+        int maxWaitingQueueSize,
+        IPagedModelRunner? runnerOverride)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
         ArgumentOutOfRangeException.ThrowIfLessThan(totalKvBlocks, 1);
@@ -262,7 +299,20 @@ public sealed class ContinuousBatchEngine : IDisposable
             }
 
             int runnerBatchCapacity = Math.Max(_maxBatchSize, _prefillChunkSize);
-            if (useGpu && CudaPagedTransformerRunner.TryCreate(
+            if (runnerOverride != null)
+            {
+                _runner = runnerOverride;
+                _pool = new PagedBlockPool(
+                    totalKvBlocks,
+                    _weights.BlockCount,
+                    _weights.HeadCountKv,
+                    _weights.HeadDim,
+                    blockSize: PagedBlockPool.DefaultBlockSize,
+                    vHeadDim: _weights.ValueDim,
+                    allocateHostBuffers: false,
+                    kvPrecision: runnerOverride.KvPrecision);
+            }
+            else if (useGpu && CudaPagedTransformerRunner.TryCreate(
                 _weights,
                 totalKvBlocks,
                 PagedBlockPool.DefaultBlockSize,
@@ -488,6 +538,9 @@ public sealed class ContinuousBatchEngine : IDisposable
     public Task<(SequenceState State, IAsyncEnumerable<string> TokenStream)> EnqueueAsync(InferenceRequest request, CancellationToken ct = default) =>
         EnqueueAsync(request, defaultModelName: null, ct);
 
+    public bool IsDeviceLost => _runner.IsDeviceLost || _faultException is GpuDeviceLostException;
+    public string? DeviceLostReason => _runner.DeviceLostReason ?? (_faultException as GpuDeviceLostException)?.Message;
+
     /// <summary>
     /// Enqueues a new inference request into the continuous batch queue using an optional <paramref name="defaultModelName"/>
     /// to disambiguate base model names that contain colons (e.g. <c>qwen2.5:7b</c>).
@@ -500,6 +553,12 @@ public sealed class ContinuousBatchEngine : IDisposable
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ct.ThrowIfCancellationRequested();
+        if (IsDeviceLost)
+        {
+            throw new GpuDeviceLostException(
+                DeviceLostReason ?? "GPU accelerator entered a sticky device-lost state; service unavailable.",
+                _faultException);
+        }
         if (_faultException is Exception loopFault)
         {
             throw new InvalidOperationException("ContinuousBatchEngine background loop faulted and cannot accept new requests.", loopFault);
@@ -860,23 +919,30 @@ public sealed class ContinuousBatchEngine : IDisposable
         }
         catch (Exception ex)
         {
-            _faultException = ex;
-            _waitingQueue.Writer.TryComplete(ex);
-            GlacierDiagnostics.LogError("[ContinuousBatchEngine] Unhandled error in continuous batching loop.", ex);
+            Exception fatalEx = (ex is GpuDeviceLostException)
+                ? ex
+                : (_runner.IsDeviceLost
+                    ? new GpuDeviceLostException(_runner.DeviceLostReason ?? ex.Message, ex)
+                    : ex);
+            _faultException = fatalEx;
+            _waitingQueue.Writer.TryComplete(fatalEx);
+            GlacierDiagnostics.LogError("[ContinuousBatchEngine] Unhandled error in continuous batching loop.", fatalEx);
         }
         finally
         {
-            // Drain and release any remaining sequences on shutdown
-            foreach (var seq in _prefillingBatch) CancelAndRecycleSequence(seq);
+            Exception? terminalFault = _faultException is GpuDeviceLostException ? _faultException : null;
+
+            // Drain and release any remaining sequences on shutdown (propagating GPU device-lost faults to callers)
+            foreach (var seq in _prefillingBatch) CancelAndRecycleSequence(seq, terminalFault);
             _prefillingBatch.Clear();
 
-            foreach (var seq in _activeBatch) CancelAndRecycleSequence(seq);
+            foreach (var seq in _activeBatch) CancelAndRecycleSequence(seq, terminalFault);
             _activeBatch.Clear();
 
             while (_waitingQueue.Reader.TryRead(out var waiting))
             {
                 Interlocked.Decrement(ref _waitingCount);
-                CancelAndRecycleSequence(waiting);
+                CancelAndRecycleSequence(waiting, terminalFault);
             }
             Volatile.Write(ref _activeSequenceCount, 0);
         }
@@ -1809,11 +1875,17 @@ public sealed class ContinuousBatchEngine : IDisposable
         }
     }
 
-    private void CancelAndRecycleSequence(SequenceState seq)
+    private void CancelAndRecycleSequence(SequenceState seq, Exception? fault = null)
     {
         seq.IsFinished = true;
-        if (string.IsNullOrEmpty(seq.FinishReason))
+        if (fault != null)
+        {
+            seq.FinishReason = "error";
+        }
+        else if (string.IsNullOrEmpty(seq.FinishReason))
+        {
             seq.FinishReason = "cancelled";
+        }
         RecycleSequenceResources(seq);
         try
         {
@@ -1823,11 +1895,19 @@ public sealed class ContinuousBatchEngine : IDisposable
         {
             GlacierDiagnostics.LogDebug($"[ContinuousBatchEngine] BlockTable release on disposed pool during cancel: {ex.Message}");
         }
-        seq.TokenChannel.Writer.TryComplete();
-        if (seq.CancellationToken.IsCancellationRequested)
-            seq.Completion.TrySetCanceled(seq.CancellationToken);
+        if (fault != null)
+        {
+            seq.TokenChannel.Writer.TryComplete(fault);
+            seq.Completion.TrySetException(fault);
+        }
         else
-            seq.Completion.TrySetCanceled();
+        {
+            seq.TokenChannel.Writer.TryComplete();
+            if (seq.CancellationToken.IsCancellationRequested)
+                seq.Completion.TrySetCanceled(seq.CancellationToken);
+            else
+                seq.Completion.TrySetCanceled();
+        }
     }
 
     private bool RunnerSupportsHiddenStateForSequence(LoraAdapterWeights? lora) =>

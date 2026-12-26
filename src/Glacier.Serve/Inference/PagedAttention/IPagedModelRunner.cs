@@ -25,6 +25,8 @@ public interface IPagedModelRunner : IDisposable
     int MaxBatchSize { get; }
     KvCachePrecision KvPrecision => KvCachePrecision.Auto;
     bool SupportsPrefixCaching => true;
+    bool IsDeviceLost => false;
+    string? DeviceLostReason => null;
 
     /// <summary>
     /// Evaluates a single token step at <paramref name="pos"/> for one sequence.

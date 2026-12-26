@@ -57,6 +57,8 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     private bool _historyEnabled;
     private float[]? _pendingHiddenHistory;
     private IReadOnlyList<float[]?>? _pendingBatchHistories;
+    private int _deviceLost;
+    private volatile string? _deviceLostReason;
     private bool _disposed;
 
     public bool IsGpuAccelerated => true;
@@ -70,6 +72,43 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     public long DeviceKvPoolBytes => _deviceKvPoolBytes;
     public bool SupportsPrefixCaching => !_useCompactSwa;
     public bool UsesCompactSwaKv => _useCompactSwa;
+    public bool UsesExpertSlabCache => _gpuModel.UsesExpertSlabCache;
+    public ExpertSlabCacheStats GetExpertSlabCacheStats() => _gpuModel.GetExpertSlabCacheStats();
+    public bool IsDeviceLost => System.Threading.Volatile.Read(ref _deviceLost) != 0;
+    public string? DeviceLostReason => _deviceLostReason;
+
+    private void ThrowIfDeviceLost()
+    {
+        if (System.Threading.Volatile.Read(ref _deviceLost) != 0)
+        {
+            throw new GpuDeviceLostException(_deviceLostReason ?? $"CUDA device lost on '{BackendName}'.");
+        }
+    }
+
+    internal void LatchDeviceLost(string reason, Exception? cause = null)
+    {
+        string normalized = string.IsNullOrWhiteSpace(reason)
+            ? $"CUDA device lost on '{BackendName}'."
+            : reason;
+        _deviceLostReason ??= normalized;
+        if (System.Threading.Interlocked.Exchange(ref _deviceLost, 1) == 0)
+        {
+            GlacierDiagnostics.LogError($"[CudaPagedTransformerRunner] Sticky GPU device-lost latch tripped: {normalized}", cause);
+        }
+    }
+
+    private static bool IsFatalCudaDeviceException(Exception ex)
+    {
+        if (ex is GpuDeviceLostException) return true;
+        if (ex is ArgumentException or ObjectDisposedException or NotSupportedException) return false;
+        string msg = ex.Message ?? string.Empty;
+        return msg.Contains("CUDA", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("cuLaunch", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("cuMemcpy", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("cuStream", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("cuCtx", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("device", StringComparison.OrdinalIgnoreCase);
+    }
 
     public bool SupportsHiddenStateCapture
     {
@@ -197,7 +236,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         _blockByteStrideV = blockByteStrideV;
         string swaTag = _useCompactSwa ? $", SWA-{weights.SlidingWindow}" : string.Empty;
         BackendName = weights.IsMoe
-            ? $"CUDA ({gpu.DeviceName}) [{(gpuModel.CpuMoeLayerCount > 0 ? "Tiered MoE" : "MoE")} {gpuModel.GpuMoeLayerCount}/{weights.BlockCount} GPU{swaTag}]"
+            ? (gpuModel.UsesExpertSlabCache
+                ? $"CUDA ({gpu.DeviceName}) [ExpertSlabCache {gpuModel.ExpertSlabCacheTotalSlabs} slabs{swaTag}]"
+                : $"CUDA ({gpu.DeviceName}) [{(gpuModel.CpuMoeLayerCount > 0 ? "Tiered MoE" : "MoE")} {gpuModel.GpuMoeLayerCount}/{weights.BlockCount} GPU{swaTag}]")
             : (_useCompactSwa ? $"CUDA ({gpu.DeviceName}) [SWA-{weights.SlidingWindow}]" : $"CUDA ({gpu.DeviceName})");
     }
 
@@ -499,6 +540,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         LoraAdapterWeights? lora)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfDeviceLost();
         if (pos < 0 || pos >= _maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Token position {pos} exceeds valid sequence range [0, {_maxSeqLen - 1}].");
 
@@ -510,36 +552,44 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             return _cpuLoraRunner!.ForwardToken(token, pos, blockTable, targetPool, logits, computeLogits, lora);
         }
 
-        EnsureEnginePoolForkMirror(pool);
-        CuDriver.CtxSetCurrent(_gpu.Handle);
-
-        if (pos == blockTable.TokenCount)
+        try
         {
-            if (!blockTable.AppendToken(out _, out _))
-                return false;
+            EnsureEnginePoolForkMirror(pool);
+            CuDriver.CtxSetCurrent(_gpu.Handle);
+
+            if (pos == blockTable.TokenCount)
+            {
+                if (!blockTable.AppendToken(out _, out _))
+                    return false;
+            }
+            else if (pos > blockTable.TokenCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Cannot evaluate non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
+            }
+
+            UploadBlockTable(blockTable);
+            IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
+            _gpuModel.ForwardPagedToken(
+                token,
+                pos,
+                _dKPool,
+                _dVPool,
+                _dBlockTable,
+                _blockSize,
+                _kvPrecision,
+                computeLogits ? logits : Span<float>.Empty,
+                computeLogits && !logits.IsEmpty,
+                _dSwaKPool,
+                _dSwaVPool,
+                swaBt);
+
+            return true;
         }
-        else if (pos > blockTable.TokenCount)
+        catch (Exception ex) when (IsFatalCudaDeviceException(ex))
         {
-            throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Cannot evaluate non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
+            LatchDeviceLost($"CUDA execution fault in ForwardToken: {ex.Message}", ex);
+            throw new GpuDeviceLostException(_deviceLostReason!, ex);
         }
-
-        UploadBlockTable(blockTable);
-        IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
-        _gpuModel.ForwardPagedToken(
-            token,
-            pos,
-            _dKPool,
-            _dVPool,
-            _dBlockTable,
-            _blockSize,
-            _kvPrecision,
-            computeLogits ? logits : Span<float>.Empty,
-            computeLogits && !logits.IsEmpty,
-            _dSwaKPool,
-            _dSwaVPool,
-            swaBt);
-
-        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -563,6 +613,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         LoraAdapterWeights? lora)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfDeviceLost();
         if (tokens.IsEmpty) return true;
         if (startPos < 0 || startPos + tokens.Length > _maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(startPos), startPos, $"Prefill chunk [{startPos}, {startPos + tokens.Length}) exceeds maxSeqLen {_maxSeqLen}.");
@@ -575,83 +626,91 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             return _cpuLoraRunner!.ForwardPrefillChunk(tokens, startPos, blockTable, targetPool, logits, computeLogits, lora);
         }
 
-        EnsureEnginePoolForkMirror(pool);
-        CuDriver.CtxSetCurrent(_gpu.Handle);
-
-        // Reserve physical block slots in BlockTable for the entire chunk so free-block accounting stays exact
-        for (int t = 0; t < tokens.Length; t++)
+        try
         {
-            int pos = startPos + t;
-            if (pos == blockTable.TokenCount)
-            {
-                if (!blockTable.AppendToken(out _, out _))
-                    return false;
-            }
-            else if (pos > blockTable.TokenCount)
-            {
-                throw new ArgumentOutOfRangeException(nameof(startPos), pos, $"Cannot evaluate non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
-            }
-        }
+            EnsureEnginePoolForkMirror(pool);
+            CuDriver.CtxSetCurrent(_gpu.Handle);
 
-        UploadBlockTable(blockTable);
-        IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
-
-        if (tokens.Length == 1)
-        {
-            _gpuModel.ForwardPagedToken(
-                tokens[0],
-                startPos,
-                _dKPool,
-                _dVPool,
-                _dBlockTable,
-                _blockSize,
-                _kvPrecision,
-                computeLogits ? logits : Span<float>.Empty,
-                computeLogits && !logits.IsEmpty,
-                _dSwaKPool,
-                _dSwaVPool,
-                swaBt);
-            return true;
-        }
-
-        if (_supportsNativeBatchGemm)
-        {
-            _gpuModel.ForwardPagedBatch(
-                tokens,
-                startPos,
-                _dKPool,
-                _dVPool,
-                _dBlockTable,
-                _blockSize,
-                _kvPrecision,
-                computeLogits ? logits : Span<float>.Empty,
-                computeLogits && !logits.IsEmpty,
-                _dSwaKPool,
-                _dSwaVPool,
-                swaBt);
-        }
-        else
-        {
+            // Reserve physical block slots in BlockTable for the entire chunk so free-block accounting stays exact
             for (int t = 0; t < tokens.Length; t++)
             {
-                bool isLast = (t == tokens.Length - 1) && computeLogits && !logits.IsEmpty;
+                int pos = startPos + t;
+                if (pos == blockTable.TokenCount)
+                {
+                    if (!blockTable.AppendToken(out _, out _))
+                        return false;
+                }
+                else if (pos > blockTable.TokenCount)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(startPos), pos, $"Cannot evaluate non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
+                }
+            }
+
+            UploadBlockTable(blockTable);
+            IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
+
+            if (tokens.Length == 1)
+            {
                 _gpuModel.ForwardPagedToken(
-                    tokens[t],
-                    startPos + t,
+                    tokens[0],
+                    startPos,
                     _dKPool,
                     _dVPool,
                     _dBlockTable,
                     _blockSize,
                     _kvPrecision,
-                    isLast ? logits : Span<float>.Empty,
-                    isLast,
+                    computeLogits ? logits : Span<float>.Empty,
+                    computeLogits && !logits.IsEmpty,
+                    _dSwaKPool,
+                    _dSwaVPool,
+                    swaBt);
+                return true;
+            }
+
+            if (_supportsNativeBatchGemm)
+            {
+                _gpuModel.ForwardPagedBatch(
+                    tokens,
+                    startPos,
+                    _dKPool,
+                    _dVPool,
+                    _dBlockTable,
+                    _blockSize,
+                    _kvPrecision,
+                    computeLogits ? logits : Span<float>.Empty,
+                    computeLogits && !logits.IsEmpty,
                     _dSwaKPool,
                     _dSwaVPool,
                     swaBt);
             }
-        }
+            else
+            {
+                for (int t = 0; t < tokens.Length; t++)
+                {
+                    bool isLast = (t == tokens.Length - 1) && computeLogits && !logits.IsEmpty;
+                    _gpuModel.ForwardPagedToken(
+                        tokens[t],
+                        startPos + t,
+                        _dKPool,
+                        _dVPool,
+                        _dBlockTable,
+                        _blockSize,
+                        _kvPrecision,
+                        isLast ? logits : Span<float>.Empty,
+                        isLast,
+                        _dSwaKPool,
+                        _dSwaVPool,
+                        swaBt);
+                }
+            }
 
-        return true;
+            return true;
+        }
+        catch (Exception ex) when (IsFatalCudaDeviceException(ex))
+        {
+            LatchDeviceLost($"CUDA execution fault in ForwardPrefillChunk: {ex.Message}", ex);
+            throw new GpuDeviceLostException(_deviceLostReason!, ex);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -673,6 +732,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         LoraAdapterWeights? lora)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfDeviceLost();
         if (tokens.IsEmpty) return true;
         if (startPos < 0 || startPos + tokens.Length > _maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(startPos), startPos, $"Draft verify chunk [{startPos}, {startPos + tokens.Length}) exceeds maxSeqLen {_maxSeqLen}.");
@@ -687,48 +747,56 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             return _cpuLoraRunner!.VerifyDraftChunk(tokens, startPos, blockTable, targetPool, logitsOut, lora);
         }
 
-        EnsureEnginePoolForkMirror(pool);
-        CuDriver.CtxSetCurrent(_gpu.Handle);
-
-        int initialTokens = blockTable.TokenCount;
-        for (int t = 0; t < tokens.Length; t++)
+        try
         {
-            int pos = startPos + t;
-            if (pos == blockTable.TokenCount)
+            EnsureEnginePoolForkMirror(pool);
+            CuDriver.CtxSetCurrent(_gpu.Handle);
+
+            int initialTokens = blockTable.TokenCount;
+            for (int t = 0; t < tokens.Length; t++)
             {
-                if (!blockTable.AppendToken(out _, out _))
+                int pos = startPos + t;
+                if (pos == blockTable.TokenCount)
+                {
+                    if (!blockTable.AppendToken(out _, out _))
+                    {
+                        blockTable.TruncateTo(initialTokens);
+                        return false;
+                    }
+                }
+                else if (pos > blockTable.TokenCount)
                 {
                     blockTable.TruncateTo(initialTokens);
-                    return false;
+                    throw new ArgumentOutOfRangeException(nameof(startPos), pos, $"Cannot verify non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
                 }
             }
-            else if (pos > blockTable.TokenCount)
+
+            UploadBlockTable(blockTable);
+            IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
+            for (int t = 0; t < tokens.Length; t++)
             {
-                blockTable.TruncateTo(initialTokens);
-                throw new ArgumentOutOfRangeException(nameof(startPos), pos, $"Cannot verify non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
+                _gpuModel.ForwardPagedToken(
+                    tokens[t],
+                    startPos + t,
+                    _dKPool,
+                    _dVPool,
+                    _dBlockTable,
+                    _blockSize,
+                    _kvPrecision,
+                    logitsOut.Slice(t * _vocabSize, _vocabSize),
+                    computeLogits: true,
+                    _dSwaKPool,
+                    _dSwaVPool,
+                    swaBt);
             }
-        }
 
-        UploadBlockTable(blockTable);
-        IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
-        for (int t = 0; t < tokens.Length; t++)
+            return true;
+        }
+        catch (Exception ex) when (IsFatalCudaDeviceException(ex))
         {
-            _gpuModel.ForwardPagedToken(
-                tokens[t],
-                startPos + t,
-                _dKPool,
-                _dVPool,
-                _dBlockTable,
-                _blockSize,
-                _kvPrecision,
-                logitsOut.Slice(t * _vocabSize, _vocabSize),
-                computeLogits: true,
-                _dSwaKPool,
-                _dSwaVPool,
-                swaBt);
+            LatchDeviceLost($"CUDA execution fault in VerifyDraftChunk: {ex.Message}", ex);
+            throw new GpuDeviceLostException(_deviceLostReason!, ex);
         }
-
-        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

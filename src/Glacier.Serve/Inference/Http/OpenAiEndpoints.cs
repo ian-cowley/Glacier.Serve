@@ -13,6 +13,7 @@ using Glacier.Inference.Engine;
 using Glacier.Serve.Core;
 using Glacier.Serve.Diagnostics;
 using Glacier.Serve.Inference.Batching;
+using Glacier.Serve.Inference.PagedAttention;
 using Glacier.Serve.Inference.Validation;
 using Glacier.Serve.Serialization;
 using Glacier.Serve.Server;
@@ -43,6 +44,11 @@ public static class OpenAiEndpoints
                 try
                 {
                     enqueued = await engine.EnqueueAsync(req, defaultModelName, requestCts.Token);
+                }
+                catch (GpuDeviceLostException ex)
+                {
+                    await WriteDeviceLostAsync(ctx.Response, ex);
+                    return;
                 }
                 catch (InferenceOverloadedException ex)
                 {
@@ -81,21 +87,33 @@ public static class OpenAiEndpoints
                     var sseBuf = HttpResponse.RentJsonBuffer();
                     try
                     {
-                        await foreach (var token in tokenStream.WithCancellation(requestCts.Token))
+                        try
                         {
-                            if (ctx.IsClientDisconnected)
+                            await foreach (var token in tokenStream.WithCancellation(requestCts.Token))
                             {
-                                requestCts.Cancel();
-                                return;
-                            }
+                                if (ctx.IsClientDisconnected)
+                                {
+                                    requestCts.Cancel();
+                                    return;
+                                }
 
-                            sseBuf.Clear();
-                            WriteChatSseChunk(sseBuf, state.RequestId, nowSec, modelName, token);
-                            if (!await ctx.Response.WriteChunkAsync(sseBuf.WrittenMemory, requestCts.Token))
-                            {
-                                requestCts.Cancel();
-                                return;
+                                sseBuf.Clear();
+                                WriteChatSseChunk(sseBuf, state.RequestId, nowSec, modelName, token);
+                                if (!await ctx.Response.WriteChunkAsync(sseBuf.WrittenMemory, requestCts.Token))
+                                {
+                                    requestCts.Cancel();
+                                    return;
+                                }
                             }
+                        }
+                        catch (GpuDeviceLostException ex)
+                        {
+                            sseBuf.Clear();
+                            WriteSseErrorChunk(sseBuf, ex.Message, "gpu_device_lost");
+                            await ctx.Response.WriteChunkAsync(sseBuf.WrittenMemory, requestCts.Token);
+                            await ctx.Response.WriteChunkAsync(s_sseDoneBytes, requestCts.Token);
+                            await ctx.Response.CompleteChunkedAsync(requestCts.Token);
+                            return;
                         }
 
                         string finishReason = SanitizeFinishReason(state.FinishReason);
@@ -141,7 +159,16 @@ public static class OpenAiEndpoints
                 }
                 else
                 {
-                    string fullResponse = await state.Completion.Task.WaitAsync(requestCts.Token);
+                    string fullResponse;
+                    try
+                    {
+                        fullResponse = await state.Completion.Task.WaitAsync(requestCts.Token);
+                    }
+                    catch (GpuDeviceLostException ex)
+                    {
+                        await WriteDeviceLostAsync(ctx.Response, ex);
+                        return;
+                    }
                     string? outContent = fullResponse;
                     string? outReasoning = null;
                     string outReason = SanitizeFinishReason(state.FinishReason);
@@ -242,6 +269,11 @@ public static class OpenAiEndpoints
                 {
                     enqueued = await engine.EnqueueAsync(req, defaultModelName, requestCts.Token);
                 }
+                catch (GpuDeviceLostException ex)
+                {
+                    await WriteDeviceLostAsync(ctx.Response, ex);
+                    return;
+                }
                 catch (InferenceOverloadedException ex)
                 {
                     await WriteOverloadedAsync(ctx.Response, ex);
@@ -279,21 +311,33 @@ public static class OpenAiEndpoints
                     var sseBuf = HttpResponse.RentJsonBuffer();
                     try
                     {
-                        await foreach (var token in tokenStream.WithCancellation(requestCts.Token))
+                        try
                         {
-                            if (ctx.IsClientDisconnected)
+                            await foreach (var token in tokenStream.WithCancellation(requestCts.Token))
                             {
-                                requestCts.Cancel();
-                                return;
-                            }
+                                if (ctx.IsClientDisconnected)
+                                {
+                                    requestCts.Cancel();
+                                    return;
+                                }
 
-                            sseBuf.Clear();
-                            WriteTextCompletionSseChunk(sseBuf, state.RequestId, nowSec, modelName, token);
-                            if (!await ctx.Response.WriteChunkAsync(sseBuf.WrittenMemory, requestCts.Token))
-                            {
-                                requestCts.Cancel();
-                                return;
+                                sseBuf.Clear();
+                                WriteTextCompletionSseChunk(sseBuf, state.RequestId, nowSec, modelName, token);
+                                if (!await ctx.Response.WriteChunkAsync(sseBuf.WrittenMemory, requestCts.Token))
+                                {
+                                    requestCts.Cancel();
+                                    return;
+                                }
                             }
+                        }
+                        catch (GpuDeviceLostException ex)
+                        {
+                            sseBuf.Clear();
+                            WriteSseErrorChunk(sseBuf, ex.Message, "gpu_device_lost");
+                            await ctx.Response.WriteChunkAsync(sseBuf.WrittenMemory, requestCts.Token);
+                            await ctx.Response.WriteChunkAsync(s_sseDoneBytes, requestCts.Token);
+                            await ctx.Response.CompleteChunkedAsync(requestCts.Token);
+                            return;
                         }
 
                         string finishReason = SanitizeFinishReason(state.FinishReason);
@@ -339,7 +383,16 @@ public static class OpenAiEndpoints
                 }
                 else
                 {
-                    string fullResponse = await state.Completion.Task.WaitAsync(requestCts.Token);
+                    string fullResponse;
+                    try
+                    {
+                        fullResponse = await state.Completion.Task.WaitAsync(requestCts.Token);
+                    }
+                    catch (GpuDeviceLostException ex)
+                    {
+                        await WriteDeviceLostAsync(ctx.Response, ex);
+                        return;
+                    }
                     var res = new CompletionResponse
                     {
                         Id = state.RequestId,
@@ -419,6 +472,38 @@ public static class OpenAiEndpoints
         if (string.Equals(finishReason, "cancelled", StringComparison.OrdinalIgnoreCase))
             return "stop";
         return finishReason;
+    }
+
+    internal static ValueTask WriteDeviceLostAsync(HttpResponse response, GpuDeviceLostException ex)
+    {
+        response.StatusCode = 503;
+        var err = new ApiErrorResponse
+        {
+            Error = new ApiErrorDetail
+            {
+                Message = ex.Message,
+                Type = "gpu_device_lost"
+            }
+        };
+        return response.WriteJsonAsync(err, ServeJsonContext.Default.ApiErrorResponse);
+    }
+
+    private static void WriteSseErrorChunk(IBufferWriter<byte> writer, string message, string type)
+    {
+        ReadOnlySpan<byte> prefix = "data: {\"error\":{\"message\":\""u8;
+        ReadOnlySpan<byte> mid = "\",\"type\":\""u8;
+        ReadOnlySpan<byte> suffix = "\",\"code\":\"service_unavailable\"}}\n\n"u8;
+
+        int maxBytes = prefix.Length + mid.Length + suffix.Length
+            + GetMaxJsonEscapedByteCount(message) + GetMaxJsonEscapedByteCount(type) + 32;
+        var span = writer.GetSpan(maxBytes);
+        int written = 0;
+        prefix.CopyTo(span[written..]); written += prefix.Length;
+        written += WriteJsonEscapedUtf8(message, span[written..]);
+        mid.CopyTo(span[written..]); written += mid.Length;
+        written += WriteJsonEscapedUtf8(type, span[written..]);
+        suffix.CopyTo(span[written..]); written += suffix.Length;
+        writer.Advance(written);
     }
 
     internal static ValueTask WriteOverloadedAsync(HttpResponse response, InferenceOverloadedException ex)
