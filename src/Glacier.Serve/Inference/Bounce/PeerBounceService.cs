@@ -1169,6 +1169,7 @@ public sealed partial class PeerBounceService
     private readonly string? _criticEndpoint;
     private readonly bool _compilerBounceEnabled;
     private readonly bool _verifyFirst;
+    private readonly bool _escalateOnFail;
     private readonly int _maxRepairs;
     private readonly TimeSpan _criticTimeout;
 
@@ -1183,6 +1184,8 @@ public sealed partial class PeerBounceService
     private long _verifierFirstPassOk;
     private long _repairAttempts;
     private long _repairsSucceeded;
+    private long _escalationsTriggered;
+    private long _escalationsSucceeded;
 
     public PeerBounceService(
         HttpClient httpClient,
@@ -1192,7 +1195,8 @@ public sealed partial class PeerBounceService
         bool compilerBounceEnabled = true,
         int maxRepairs = 2,
         TimeSpan? criticTimeout = null,
-        bool verifyFirst = false)
+        bool verifyFirst = false,
+        bool escalateOnFail = false)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(verifier);
@@ -1204,12 +1208,14 @@ public sealed partial class PeerBounceService
         _criticEndpoint = string.IsNullOrWhiteSpace(criticEndpoint) ? null : criticEndpoint.TrimEnd('/');
         _compilerBounceEnabled = compilerBounceEnabled;
         _verifyFirst = verifyFirst;
+        _escalateOnFail = escalateOnFail;
         _maxRepairs = Math.Clamp(maxRepairs, 0, 3);
         _criticTimeout = criticTimeout ?? TimeSpan.FromSeconds(45);
     }
 
     public TimeSpan CriticTimeout => _criticTimeout;
     public bool VerifyFirst => _verifyFirst;
+    public bool EscalateOnFail => _escalateOnFail;
 
     public BounceStatusResponse GetStatus() => new()
     {
@@ -1217,6 +1223,7 @@ public sealed partial class PeerBounceService
         CriticEndpoint = _criticEndpoint,
         CompilerBounceEnabled = _compilerBounceEnabled,
         VerifyFirst = _verifyFirst,
+        EscalateOnFail = _escalateOnFail,
         MaxRepairs = _maxRepairs,
         TotalRequests = Interlocked.Read(ref _totalRequests),
         BypassedRequests = Interlocked.Read(ref _bypassedRequests),
@@ -1226,6 +1233,8 @@ public sealed partial class PeerBounceService
         VerifierFirstPassOk = Interlocked.Read(ref _verifierFirstPassOk),
         RepairAttempts = Interlocked.Read(ref _repairAttempts),
         RepairsSucceeded = Interlocked.Read(ref _repairsSucceeded),
+        EscalationsTriggered = Interlocked.Read(ref _escalationsTriggered),
+        EscalationsSucceeded = Interlocked.Read(ref _escalationsSucceeded),
     };
 
     public static BounceTaskKind ClassifyRequest(IReadOnlyList<ChatMessage> messages, int maxTokens)
@@ -1451,7 +1460,8 @@ public sealed partial class PeerBounceService
             currentText = promotedToolCall;
         }
 
-        if (!_compilerBounceEnabled || _maxRepairs == 0 || kind == BounceTaskKind.General)
+        bool canEscalate = _escalateOnFail && _criticEndpoint != null;
+        if (!_compilerBounceEnabled || (_maxRepairs == 0 && !canEscalate) || kind == BounceTaskKind.General)
         {
             return new BounceCompletionResult(
                 currentText,
@@ -1470,12 +1480,16 @@ public sealed partial class PeerBounceService
         int effectiveMaxRepairs = _maxRepairs;
         int assistantContextCap = kind == BounceTaskKind.HtmlJs ? 8000 : 4000;
         int repairsUsed = 0;
+        bool verified = false;
+        BounceVerificationResult? lastVerify = null;
         for (int attempt = 0; attempt <= effectiveMaxRepairs; attempt++)
         {
             Interlocked.Increment(ref _verifierChecks);
             var verify = await _verifier.VerifyAsync(kind, userPrompt, currentText, ct).ConfigureAwait(false);
+            lastVerify = verify;
             if (verify.Success)
             {
+                verified = true;
                 if (attempt == 0)
                     Interlocked.Increment(ref _verifierFirstPassOk);
                 else
@@ -1595,6 +1609,161 @@ public sealed partial class PeerBounceService
             }
         }
 
+        // Stage 3: Optional Escalation to Critic on Persistent Verification Failure
+        if (!verified && canEscalate)
+        {
+            Interlocked.Increment(ref _escalationsTriggered);
+            TimeSpan escalationTimeout = TimeSpan.FromTicks(Math.Min(TimeSpan.FromMinutes(5).Ticks, _criticTimeout.Ticks * 2));
+            try
+            {
+                string criticModel = await ResolveModelIdAsync(_criticEndpoint!, isCritic: true, null, ct).ConfigureAwait(false);
+                var escalationMessages = BuildEscalationMessages(messageArray, lastVerify?.ErrorMessage);
+                var escResp = await CallEndpointAsync(
+                    _criticEndpoint!,
+                    criticModel,
+                    escalationMessages,
+                    temperature,
+                    effectiveMaxTokens,
+                    disableThinking: false,
+                    reasoningEffort,
+                    chatTemplateKwargs,
+                    timeout: escalationTimeout,
+                    ct).ConfigureAwait(false);
+                totalPromptTokens += escResp.PromptTokens;
+                totalCompletionTokens += escResp.CompletionTokens;
+
+                string escText = escResp.Content;
+                string? escReasoning = escResp.ReasoningContent;
+                string escFinish = escResp.FinishReason;
+                UpstreamTimings? escTimings = escResp.Timings ?? latestTimings;
+
+                if (kind == BounceTaskKind.ToolCall &&
+                    !escText.Contains("<tool_call>", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(escReasoning) &&
+                    SandboxedProcessBounceVerifier.TryExtractValidToolCall(escReasoning, out string escPromoted))
+                {
+                    escText = escPromoted;
+                }
+
+                // Up to 1 local verify + repair pass on the escalated response
+                bool escVerified = false;
+                for (int escAttempt = 0; escAttempt <= 1; escAttempt++)
+                {
+                    Interlocked.Increment(ref _verifierChecks);
+                    var escVerify = await _verifier.VerifyAsync(kind, userPrompt, escText, ct).ConfigureAwait(false);
+                    if (escVerify.Success)
+                    {
+                        escVerified = true;
+                        break;
+                    }
+
+                    if (escAttempt == 1)
+                        break;
+
+                    var escRepairPrompt = new StringBuilder();
+                    escRepairPrompt.AppendLine($"[LOCAL VERIFIER ERROR] {escVerify.ErrorMessage}");
+                    if (string.IsNullOrWhiteSpace(escText))
+                    {
+                        escRepairPrompt.AppendLine(kind == BounceTaskKind.ToolCall
+                            ? "[PROTOCOL HINT] Your previous visible response `content` was empty. Emit ONLY the required `<tool_call>{\"name\": ..., \"arguments\": ...}</tool_call>` directly in visible `content`."
+                            : "[PROTOCOL HINT] Your previous visible response `content` was empty. Emit the complete required answer directly in visible `content`.");
+                    }
+                    AppendGenericRepairHint(escRepairPrompt, kind, escVerify.ErrorMessage, escText, escReasoning);
+                    escRepairPrompt.AppendLine("Fix ONLY this error and return the complete, corrected, concise final response in the exact required format.");
+
+                    string escAssistantTurn = string.IsNullOrWhiteSpace(escText)
+                        ? "[No visible content emitted]"
+                        : (escText.Length > assistantContextCap ? escText[..assistantContextCap] : escText);
+
+                    var escRepairMessages = new List<ChatMessage>(escalationMessages)
+                    {
+                        new() { Role = "assistant", Content = escAssistantTurn },
+                        new() { Role = "user", Content = escRepairPrompt.ToString() }
+                    };
+
+                    bool disableThinkOnEscRepair = kind == BounceTaskKind.ToolCall && string.IsNullOrWhiteSpace(escText);
+                    var escRepaired = await CallEndpointAsync(
+                        _criticEndpoint!,
+                        criticModel,
+                        escRepairMessages.ToArray(),
+                        0.0,
+                        effectiveMaxTokens,
+                        disableThinking: disableThinkOnEscRepair,
+                        disableThinkOnEscRepair ? null : reasoningEffort,
+                        chatTemplateKwargs,
+                        timeout: escalationTimeout,
+                        ct).ConfigureAwait(false);
+                    totalPromptTokens += escRepaired.PromptTokens;
+                    totalCompletionTokens += escRepaired.CompletionTokens;
+                    escTimings = escRepaired.Timings ?? escTimings;
+                    escReasoning = escRepaired.ReasoningContent;
+
+                    string escRepairedText = escRepaired.Content;
+                    if (kind == BounceTaskKind.ToolCall &&
+                        !escRepairedText.Contains("<tool_call>", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(escRepaired.ReasoningContent) &&
+                        SandboxedProcessBounceVerifier.TryExtractValidToolCall(escRepaired.ReasoningContent, out string escRepPromoted))
+                    {
+                        escRepairedText = escRepPromoted;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(escRepairedText))
+                    {
+                        escText = escRepairedText;
+                        escFinish = escRepaired.FinishReason;
+                    }
+                }
+
+                if (escVerified)
+                {
+                    Interlocked.Increment(ref _escalationsSucceeded);
+                    if (!criticAssisted)
+                    {
+                        criticAssisted = true;
+                        Interlocked.Increment(ref _criticAssistedRequests);
+                    }
+                    return new BounceCompletionResult(
+                        escText,
+                        escFinish,
+                        criticModel,
+                        totalPromptTokens,
+                        totalCompletionTokens,
+                        repairsUsed,
+                        criticAssisted,
+                        false,
+                        escTimings,
+                        escReasoning);
+                }
+                else if (string.IsNullOrWhiteSpace(currentText) && !string.IsNullOrWhiteSpace(escText))
+                {
+                    if (!criticAssisted)
+                    {
+                        criticAssisted = true;
+                        Interlocked.Increment(ref _criticAssistedRequests);
+                    }
+                    return new BounceCompletionResult(
+                        escText,
+                        escFinish,
+                        criticModel,
+                        totalPromptTokens,
+                        totalCompletionTokens,
+                        repairsUsed,
+                        criticAssisted,
+                        false,
+                        escTimings,
+                        escReasoning);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                Interlocked.Increment(ref _criticFallbacks);
+            }
+        }
+
         return new BounceCompletionResult(
             currentText,
             currentFinish,
@@ -1606,6 +1775,46 @@ public sealed partial class PeerBounceService
             false,
             latestTimings,
             currentReasoning);
+    }
+
+    private static ChatMessage[] BuildEscalationMessages(ChatMessage[] original, string? verifierError)
+    {
+        string errExcerpt = string.IsNullOrWhiteSpace(verifierError)
+            ? "The initial draft failed local compiler/runtime verification."
+            : (verifierError.Length > 1000 ? verifierError[..1000] : verifierError);
+        string escalationNote =
+            $"\n\n[Escalation Notice — Primary draft failed local verification with error: {errExcerpt}]\n" +
+            "Solve the original request cleanly from scratch, avoid this verification error, and return the complete response in the exact required format.";
+
+        var list = new List<ChatMessage>(original.Length + 1);
+        int lastUserIdx = -1;
+        for (int i = original.Length - 1; i >= 0; i--)
+        {
+            if (string.Equals(original[i].Role, "user", StringComparison.OrdinalIgnoreCase))
+            {
+                lastUserIdx = i;
+                break;
+            }
+        }
+
+        for (int i = 0; i < original.Length; i++)
+        {
+            if (i == lastUserIdx)
+            {
+                list.Add(new ChatMessage { Role = original[i].Role, Content = (original[i].Content ?? string.Empty) + escalationNote });
+            }
+            else
+            {
+                list.Add(original[i]);
+            }
+        }
+
+        if (lastUserIdx < 0)
+        {
+            list.Add(new ChatMessage { Role = "user", Content = escalationNote.TrimStart() });
+        }
+
+        return list.ToArray();
     }
 
     private static void AppendGenericRepairHint(

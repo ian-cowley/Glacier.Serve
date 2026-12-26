@@ -1032,4 +1032,219 @@ public sealed class BounceRuntimeVerifierTests
             if (File.Exists(fakeHarness)) File.Delete(fakeHarness);
         }
     }
+
+    [Fact]
+    public async Task PeerBounceService_EscalateOnFail_ZeroCostOnPrimaryPass_EscalatesWithOneRepair_AndFallsBackGracefully()
+    {
+        var primaryReplies = new Queue<string>([
+            // Case 1: Primary passes immediately -> ZERO escalation, ZERO critic calls
+            "Clean answer.\nFINAL_ANSWER: 42",
+            // Case 2: Primary fails initial + 1 repair -> escalates to critic, critic passes on 1st try
+            "Broken draft.\nFINAL_ANSWER: **18**",
+            "Still broken.\nFINAL_ANSWER: 18**",
+            // Case 3: Primary fails initial + 1 repair -> escalates to critic, critic fails 1st try & passes on its 1 repair turn
+            "Broken draft.\nFINAL_ANSWER: `99`",
+            "Still broken.\nFINAL_ANSWER: **99**",
+            // Case 4: Primary fails initial + 1 repair -> critic throws HTTP 500 -> graceful fallback to primary
+            "Broken draft.\nFINAL_ANSWER: **7**",
+            "Still broken.\nFINAL_ANSWER: 7**"
+        ]);
+
+        var criticBodies = new List<string>();
+        int criticCall = 0;
+
+        var handler = new StubHttpHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/v1/models")
+            {
+                string modelId = req.RequestUri.Host.Contains("critic", StringComparison.Ordinal) ? "strong-critic" : "fast-primary";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"object\":\"list\",\"data\":[{{\"id\":\"{modelId}\"}}]}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            string body = await req.Content!.ReadAsStringAsync(ct);
+            if (req.RequestUri!.Host.Contains("critic", StringComparison.Ordinal))
+            {
+                criticBodies.Add(body);
+                int idx = Interlocked.Increment(ref criticCall);
+                // Repair hints during primary repairs have "Verifier error:" in user message (from TryFetchCriticRepairHintAsync)
+                if (body.Contains("Verifier error:", StringComparison.Ordinal))
+                {
+                    var hintResp = new ChatCompletionResponse
+                    {
+                        Id = $"ch-{idx}",
+                        Created = 1,
+                        Model = "strong-critic",
+                        Choices = [new ChatChoice { Index = 0, Message = new ChatMessage { Role = "assistant", Content = "- Remove markdown formatting." }, FinishReason = "stop" }],
+                        Usage = new ChatUsage { PromptTokens = 10, CompletionTokens = 8, TotalTokens = 18 }
+                    };
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(hintResp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+                    };
+                }
+
+                // Escalation calls (in order: Case 2 first try OK, Case 3 first try bad, Case 3 repair OK, Case 4 HTTP 500)
+                if (body.Contains("Case4Prompt", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                    {
+                        Content = new StringContent("{\"error\":\"critic overloaded\"}", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                string escContent;
+                if (body.Contains("Case2Prompt", StringComparison.Ordinal))
+                {
+                    escContent = "Solved cleanly.\nFINAL_ANSWER: 18";
+                }
+                else if (body.Contains("[LOCAL VERIFIER ERROR]", StringComparison.Ordinal))
+                {
+                    escContent = "Repaired cleanly.\nFINAL_ANSWER: 99";
+                }
+                else
+                {
+                    escContent = "First escalated try.\nFINAL_ANSWER: **99**";
+                }
+
+                var escResp = new ChatCompletionResponse
+                {
+                    Id = $"esc-{idx}",
+                    Created = 1,
+                    Model = "strong-critic",
+                    Choices = [new ChatChoice { Index = 0, Message = new ChatMessage { Role = "assistant", Content = escContent }, FinishReason = "stop" }],
+                    Usage = new ChatUsage { PromptTokens = 25, CompletionTokens = 15, TotalTokens = 40 }
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(escResp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+                };
+            }
+
+            string reply = primaryReplies.Dequeue();
+            var pResp = new ChatCompletionResponse
+            {
+                Id = "p",
+                Created = 1,
+                Model = "fast-primary",
+                Choices = [new ChatChoice { Index = 0, Message = new ChatMessage { Role = "assistant", Content = reply }, FinishReason = "stop" }],
+                Usage = new ChatUsage { PromptTokens = 20, CompletionTokens = 10, TotalTokens = 30 }
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(pResp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        var verifier = new SandboxedProcessBounceVerifier(harnessExePath: null);
+        var bounce = new PeerBounceService(
+            http,
+            verifier,
+            primaryEndpoint: "http://fast-primary.local:18080",
+            criticEndpoint: "http://strong-critic.local:18081",
+            compilerBounceEnabled: true,
+            maxRepairs: 1,
+            verifyFirst: true,
+            escalateOnFail: true);
+
+        Assert.True(bounce.EscalateOnFail);
+        Assert.True(bounce.GetStatus().EscalateOnFail);
+
+        // Case 1: Primary passes -> ZERO critic/escalation calls
+        var r1 = await bounce.CompleteAsync(
+            [new ChatMessage { Role = "user", Content = "Case1Prompt: Solve and end with FINAL_ANSWER: <int>." }],
+            null, 0.0, 256, CancellationToken.None);
+        Assert.Equal("fast-primary", r1.ModelId);
+        Assert.Contains("FINAL_ANSWER: 42", r1.Content, StringComparison.Ordinal);
+        Assert.Empty(criticBodies);
+        Assert.Equal(0, bounce.GetStatus().EscalationsTriggered);
+
+        // Case 2: Primary fails all repairs -> escalates with original prompt + verifier error -> critic passes 1st try
+        var r2 = await bounce.CompleteAsync(
+            [new ChatMessage { Role = "user", Content = "Case2Prompt: Solve and end with FINAL_ANSWER: <int>." }],
+            null, 0.0, 256, CancellationToken.None);
+        Assert.Equal("strong-critic", r2.ModelId);
+        Assert.True(r2.CriticAssisted);
+        Assert.Contains("FINAL_ANSWER: 18", r2.Content, StringComparison.Ordinal);
+        Assert.Contains(criticBodies, b => b.Contains("Case2Prompt", StringComparison.Ordinal) && b.Contains("Escalation Notice", StringComparison.Ordinal));
+        Assert.Equal(1, bounce.GetStatus().EscalationsTriggered);
+        Assert.Equal(1, bounce.GetStatus().EscalationsSucceeded);
+
+        // Case 3: Escalated critic fails its 1st try and succeeds on its 1 local repair turn
+        var r3 = await bounce.CompleteAsync(
+            [new ChatMessage { Role = "user", Content = "Case3Prompt: Solve and end with FINAL_ANSWER: <int>." }],
+            null, 0.0, 256, CancellationToken.None);
+        Assert.Equal("strong-critic", r3.ModelId);
+        Assert.Contains("FINAL_ANSWER: 99", r3.Content, StringComparison.Ordinal);
+        Assert.Equal(2, bounce.GetStatus().EscalationsTriggered);
+        Assert.Equal(2, bounce.GetStatus().EscalationsSucceeded);
+
+        // Case 4: Escalated critic HTTP 500 -> graceful fallback to primary draft (no exception)
+        var r4 = await bounce.CompleteAsync(
+            [new ChatMessage { Role = "user", Content = "Case4Prompt: Solve and end with FINAL_ANSWER: <int>." }],
+            null, 0.0, 256, CancellationToken.None);
+        Assert.Equal("fast-primary", r4.ModelId);
+        Assert.Contains("FINAL_ANSWER: 7**", r4.Content, StringComparison.Ordinal);
+        var st = bounce.GetStatus();
+        Assert.Equal(3, st.EscalationsTriggered);
+        Assert.Equal(2, st.EscalationsSucceeded);
+        Assert.True(st.CriticFallbacks >= 1);
+    }
+
+    [Fact]
+    public async Task PeerBounceService_EscalateOnFail_WithZeroMaxRepairs_StillVerifiesAndEscalates()
+    {
+        var handler = new StubHttpHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/v1/models")
+            {
+                string modelId = req.RequestUri.Host.Contains("critic", StringComparison.Ordinal) ? "strong-critic" : "fast-primary";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"object\":\"list\",\"data\":[{{\"id\":\"{modelId}\"}}]}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            _ = await req.Content!.ReadAsStringAsync(ct);
+            bool isCritic = req.RequestUri!.Host.Contains("critic", StringComparison.Ordinal);
+            string reply = isCritic ? "FINAL_ANSWER: 55" : "FINAL_ANSWER: **55**";
+            var resp = new ChatCompletionResponse
+            {
+                Id = isCritic ? "c" : "p",
+                Created = 1,
+                Model = isCritic ? "strong-critic" : "fast-primary",
+                Choices = [new ChatChoice { Index = 0, Message = new ChatMessage { Role = "assistant", Content = reply }, FinishReason = "stop" }],
+                Usage = new ChatUsage { PromptTokens = 10, CompletionTokens = 10, TotalTokens = 20 }
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(resp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        var verifier = new SandboxedProcessBounceVerifier(harnessExePath: null);
+        var bounce = new PeerBounceService(
+            http,
+            verifier,
+            primaryEndpoint: "http://fast-primary.local:18080",
+            criticEndpoint: "http://strong-critic.local:18081",
+            compilerBounceEnabled: true,
+            maxRepairs: 0,
+            verifyFirst: true,
+            escalateOnFail: true);
+
+        var res = await bounce.CompleteAsync(
+            [new ChatMessage { Role = "user", Content = "Compute value and end with FINAL_ANSWER: <int>." }],
+            null, 0.0, 256, CancellationToken.None);
+
+        Assert.Equal("strong-critic", res.ModelId);
+        Assert.Equal("FINAL_ANSWER: 55", res.Content);
+        Assert.Equal(0, res.RepairsUsed);
+        Assert.Equal(1, bounce.GetStatus().EscalationsTriggered);
+        Assert.Equal(1, bounce.GetStatus().EscalationsSucceeded);
+    }
 }

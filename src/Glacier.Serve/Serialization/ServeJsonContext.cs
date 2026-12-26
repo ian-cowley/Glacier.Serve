@@ -249,6 +249,7 @@ public sealed class BounceStatusResponse
     public string? CriticEndpoint { get; init; }
     [JsonPropertyName("compiler_bounce_enabled")] public bool CompilerBounceEnabled { get; init; }
     [JsonPropertyName("verify_first")] public bool VerifyFirst { get; init; }
+    [JsonPropertyName("escalate_on_fail")] public bool EscalateOnFail { get; init; }
     [JsonPropertyName("max_repairs")] public int MaxRepairs { get; init; }
     [JsonPropertyName("total_requests")] public long TotalRequests { get; init; }
     [JsonPropertyName("bypassed_requests")] public long BypassedRequests { get; init; }
@@ -258,6 +259,8 @@ public sealed class BounceStatusResponse
     [JsonPropertyName("verifier_first_pass_ok")] public long VerifierFirstPassOk { get; init; }
     [JsonPropertyName("repair_attempts")] public long RepairAttempts { get; init; }
     [JsonPropertyName("repairs_succeeded")] public long RepairsSucceeded { get; init; }
+    [JsonPropertyName("escalations_triggered")] public long EscalationsTriggered { get; init; }
+    [JsonPropertyName("escalations_succeeded")] public long EscalationsSucceeded { get; init; }
 }
 
 /// <summary>
