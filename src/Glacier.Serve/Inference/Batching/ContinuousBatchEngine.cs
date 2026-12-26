@@ -13,6 +13,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Gpu;
 using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
 using Glacier.Inference.Sampling;
@@ -151,6 +152,10 @@ public sealed class ContinuousBatchEngine : IDisposable
     public int MaxWaitingQueueSize => _maxWaitingQueueSize;
     public bool IsGpuAccelerated => _runner.IsGpuAccelerated;
     public string ActiveBackend => _runner.BackendName;
+    public ExpertSlabCacheStats? ExpertSlabCacheStats =>
+        _runner is CudaPagedTransformerRunner cuda && cuda.UsesExpertSlabCache
+            ? cuda.GetExpertSlabCacheStats()
+            : null;
     public KvCachePrecision KvPrecision => _pool.Precision;
     public int ActiveBatchSize => Volatile.Read(ref _activeSequenceCount);
     public int WaitingQueueLength => Volatile.Read(ref _waitingCount);
