@@ -299,9 +299,16 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         }
 
         KvCachePrecision resolvedPrecision = kvPrecision == KvCachePrecision.Auto ? KvCachePrecision.Fp16 : kvPrecision;
-        if (resolvedPrecision is not (KvCachePrecision.Fp16 or KvCachePrecision.Q8_0 or KvCachePrecision.Q4_0))
+        if (resolvedPrecision is not (KvCachePrecision.Fp16 or KvCachePrecision.Q8_0 or KvCachePrecision.Q4_0 or KvCachePrecision.TurboQuant3))
         {
-            LastFallbackReason = $"KV cache precision '{resolvedPrecision}' requires CPU PagedTransformerRunner (CUDA supports Fp16, Q8_0, Q4_0).";
+            LastFallbackReason = $"KV cache precision '{resolvedPrecision}' requires CPU PagedTransformerRunner (CUDA supports Fp16, Q8_0, Q4_0, TurboQuant3).";
+            GlacierDiagnostics.LogInformation(
+                $"[CudaPagedTransformerRunner] {LastFallbackReason}");
+            return false;
+        }
+        if (resolvedPrecision == KvCachePrecision.TurboQuant3 && !Qwen2GpuModel.IsTurboQuant3HeadDimSupported(weights.HeadDim))
+        {
+            LastFallbackReason = $"KV cache precision 'TurboQuant3' requires head_dim in {{64, 128, 256, 512}} (model head_dim={weights.HeadDim}).";
             GlacierDiagnostics.LogInformation(
                 $"[CudaPagedTransformerRunner] {LastFallbackReason}");
             return false;
