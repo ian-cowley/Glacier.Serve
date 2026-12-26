@@ -149,6 +149,18 @@ public sealed class HealthCheckResponse
     [JsonPropertyName("total_kv_blocks")] public int TotalKvBlocks { get; set; }
     [JsonPropertyName("tokens_generated")] public long TokensGenerated { get; set; }
     [JsonPropertyName("throughput_tok_s")] public double ThroughputTokS { get; set; }
+    [JsonPropertyName("expert_slab_hit_percent")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ExpertSlabHitPercent { get; set; }
+    [JsonPropertyName("fate_prefetches_issued")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? FatePrefetchesIssued { get; set; }
+    [JsonPropertyName("fate_prefetch_hits")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? FatePrefetchHits { get; set; }
+    [JsonPropertyName("fate_recall_percent")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? FateRecallPercent { get; set; }
     [JsonPropertyName("sleep_state")] public string? SleepState { get; set; }
     [JsonPropertyName("pending_dreams")] public int? PendingDreams { get; set; }
     [JsonPropertyName("devices")] public List<AcceleratorDeviceStatus>? Devices { get; set; }

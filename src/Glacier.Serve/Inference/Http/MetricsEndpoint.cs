@@ -56,6 +56,7 @@ public static class MetricsEndpoint
                 npuStatuses.Add(ToDeviceStatus(npuDevices[i]));
             }
 
+            var slabStats = engine?.ExpertSlabCacheStats;
             var health = new HealthCheckResponse
             {
                 Status = "ok",
@@ -70,6 +71,10 @@ public static class MetricsEndpoint
                 TotalKvBlocks = engine?.BlockPool.TotalBlocks ?? 0,
                 TokensGenerated = engine?.TotalTokensGenerated ?? 0,
                 ThroughputTokS = engine?.ThroughputTokensPerSec ?? 0.0,
+                ExpertSlabHitPercent = slabStats.HasValue ? Math.Round(slabStats.Value.HitRatePercent, 2) : null,
+                FatePrefetchesIssued = slabStats?.FatePrefetchesIssued,
+                FatePrefetchHits = slabStats?.FatePrefetchHits,
+                FateRecallPercent = slabStats.HasValue ? Math.Round(slabStats.Value.FateRecallPercent, 2) : null,
                 SleepState = engine?.SleepDaemon?.CurrentState.ToString(),
                 PendingDreams = engine?.SleepDaemon?.PendingDreamCount,
                 Devices = deviceStatuses,
@@ -106,6 +111,25 @@ public static class MetricsEndpoint
                 sb.AppendLine("# HELP glacier_step_latency_ms Duration of last iteration batch step in ms");
                 sb.AppendLine("# TYPE glacier_step_latency_ms gauge");
                 sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_step_latency_ms {engine.LastIterationMs:F2}"));
+
+                if (engine.ExpertSlabCacheStats is { } slab)
+                {
+                    sb.AppendLine("# HELP glacier_expert_slab_hit_percent Dynamic CUDA ExpertSlabCache hit rate percentage");
+                    sb.AppendLine("# TYPE glacier_expert_slab_hit_percent gauge");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_expert_slab_hit_percent {slab.HitRatePercent:F2}"));
+
+                    sb.AppendLine("# HELP glacier_fate_prefetches_issued_total Total Fate cross-layer MoE gate prefetches issued");
+                    sb.AppendLine("# TYPE glacier_fate_prefetches_issued_total counter");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_fate_prefetches_issued_total {slab.FatePrefetchesIssued}"));
+
+                    sb.AppendLine("# HELP glacier_fate_prefetch_hits_total Total Fate prefetched experts hit on layer L+1");
+                    sb.AppendLine("# TYPE glacier_fate_prefetch_hits_total counter");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_fate_prefetch_hits_total {slab.FatePrefetchHits}"));
+
+                    sb.AppendLine("# HELP glacier_fate_recall_percent Fate cross-layer top-K router prediction recall percentage");
+                    sb.AppendLine("# TYPE glacier_fate_recall_percent gauge");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_fate_recall_percent {slab.FateRecallPercent:F2}"));
+                }
 
                 if (engine.SleepDaemon is { } sleepDaemon)
                 {
