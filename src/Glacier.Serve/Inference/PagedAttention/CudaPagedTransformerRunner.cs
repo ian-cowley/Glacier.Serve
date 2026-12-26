@@ -57,11 +57,14 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     private bool _historyEnabled;
     private float[]? _pendingHiddenHistory;
     private IReadOnlyList<float[]?>? _pendingBatchHistories;
+    private float[]? _lastGpuHidden;
+    private float[]? _defaultGpuHiddenHistory;
     private int _deviceLost;
     private volatile string? _deviceLostReason;
     private bool _disposed;
 
     public bool IsGpuAccelerated => true;
+    internal GpuContext GpuContext => _gpu;
     public string BackendName { get; }
     public int HiddenDim => _weights.EmbeddingLength;
     public int VocabSize => _vocabSize;
@@ -114,18 +117,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             || msg.Contains("device", StringComparison.OrdinalIgnoreCase);
     }
 
-    public bool SupportsHiddenStateCapture
-    {
-        get
-        {
-            lock (_loraFallbackLock)
-            {
-                return _cpuLoraRunner != null;
-            }
-        }
-    }
+    public bool SupportsHiddenStateCapture => !_disposed && !IsDeviceLost;
 
-    bool IPagedHiddenStateContext.SupportsHiddenStateCapture(LoraAdapterWeights? lora) => lora != null;
+    bool IPagedHiddenStateContext.SupportsHiddenStateCapture(LoraAdapterWeights? lora) => !_disposed && !IsDeviceLost;
 
     void IPagedHiddenStateContext.BindHiddenStateHistory(float[]? history)
     {
@@ -150,6 +144,8 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         ObjectDisposedException.ThrowIf(_disposed, this);
         lock (_loraFallbackLock)
         {
+            if (_lastGpuHidden != null)
+                return _lastGpuHidden;
             return _cpuLoraRunner != null ? _cpuLoraRunner.GetLastHiddenState() : ReadOnlySpan<float>.Empty;
         }
     }
@@ -181,9 +177,41 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     public bool TryGetHiddenStateAt(int position, Span<float> destination)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        int dim = _weights.EmbeddingLength;
+        if ((uint)position >= (uint)_maxSeqLen || destination.Length < dim)
+            return false;
+
         lock (_loraFallbackLock)
         {
+            float[]? hist = _pendingHiddenHistory ?? _defaultGpuHiddenHistory;
+            int offset = position * dim;
+            if (_historyEnabled && hist != null && offset + dim <= hist.Length)
+            {
+                hist.AsSpan(offset, dim).CopyTo(destination);
+                return true;
+            }
             return _cpuLoraRunner != null && _cpuLoraRunner.TryGetHiddenStateAt(position, destination);
+        }
+    }
+
+    private void CaptureGpuHiddenStateAt(int pos, float[]? explicitHistory = null)
+    {
+        float[]? target = explicitHistory ?? _pendingHiddenHistory;
+        if (!_historyEnabled && target == null)
+            return;
+
+        int dim = _weights.EmbeddingLength;
+        _lastGpuHidden ??= new float[dim];
+        _gpuModel.CopyLastHiddenState(_lastGpuHidden);
+
+        if (target == null && _historyEnabled)
+            target = _defaultGpuHiddenHistory ??= new float[checked(_maxSeqLen * dim)];
+
+        if (target != null && (uint)pos < (uint)_maxSeqLen)
+        {
+            int offset = pos * dim;
+            if (offset + dim <= target.Length)
+                _lastGpuHidden.AsSpan().CopyTo(target.AsSpan(offset, dim));
         }
     }
 
@@ -320,6 +348,31 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         int maxConcurrentSequences,
         PrefillAttentionPrecision prefillPrecision,
         string? strixe2ColdDir,
+        [NotNullWhen(true)] out CudaPagedTransformerRunner? runner) =>
+        TryCreate(
+            weights,
+            totalBlocks,
+            blockSize,
+            maxSeqLen,
+            maxBatchSize,
+            kvPrecision,
+            maxConcurrentSequences,
+            prefillPrecision,
+            strixe2ColdDir,
+            extraReservedVramBytes: 0UL,
+            out runner);
+
+    public static bool TryCreate(
+        ModelWeights weights,
+        int totalBlocks,
+        int blockSize,
+        int maxSeqLen,
+        int maxBatchSize,
+        KvCachePrecision kvPrecision,
+        int maxConcurrentSequences,
+        PrefillAttentionPrecision prefillPrecision,
+        string? strixe2ColdDir,
+        ulong extraReservedVramBytes,
         [NotNullWhen(true)] out CudaPagedTransformerRunner? runner)
     {
         runner = null;
@@ -411,10 +464,11 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             nuint swaBlockTableBytes = useCompactSwa
                 ? checked((nuint)((long)swaMaxSlots * Math.Max(1, maxBlocksPerSeq) * sizeof(int)))
                 : (nuint)0;
+            ulong totalReserveHeadroom = SafetyVramHeadroomBytes + extraReservedVramBytes;
             ulong kvAndReserveBytes = (ulong)poolBytesK + (ulong)poolBytesV
                 + (ulong)swaPoolBytesK + (ulong)swaPoolBytesV
                 + (ulong)blockTableBytes + (ulong)swaBlockTableBytes
-                + SafetyVramHeadroomBytes;
+                + totalReserveHeadroom;
             ulong requiredBytes = estimatedModelBytes + kvAndReserveBytes;
 
             var (freeBytes, _) = gpu.GetMemoryInfo();
@@ -426,7 +480,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     ? Qwen2GpuModel.GetPagedPoolByteSizes(totalSwaBlocks, swaLayers, headsKv, headDim, vHeadDim, blockSize, KvCachePrecision.Q8_0)
                     : ((nuint)0, (nuint)0);
                 ulong q8KvAndReserve = (ulong)q8PoolK + (ulong)q8PoolV + (ulong)q8SwaK + (ulong)q8SwaV
-                    + (ulong)blockTableBytes + (ulong)swaBlockTableBytes + SafetyVramHeadroomBytes;
+                    + (ulong)blockTableBytes + (ulong)swaBlockTableBytes + totalReserveHeadroom;
                 ulong q8RequiredBytes = estimatedModelBytes + q8KvAndReserve;
                 if (freeBytes >= q8RequiredBytes)
                 {
@@ -490,14 +544,14 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             gpu.Synchronize();
 
             // Allocate KV pools BEFORE Qwen2GpuModel so UploadTieredMoeExperts sees exact remaining free VRAM
-            // with KV already locked in device memory (only SafetyVramHeadroomBytes needs to be held back).
+            // with KV already locked in device memory (holding back SafetyVramHeadroomBytes + any sidecar VRAM budget).
             gpuModel = new Qwen2GpuModel(
                 gpu,
                 weights,
                 maxSeqLen: maxSeqLen,
                 kvPrecision: resolvedPrecision,
                 allocateContiguousKvCache: false,
-                reservedVramBytes: SafetyVramHeadroomBytes);
+                reservedVramBytes: totalReserveHeadroom);
             gpuModel.PrefillPrecision = prefillPrecision;
             if (!string.IsNullOrWhiteSpace(strixe2ColdDir))
             {
@@ -630,6 +684,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 _dSwaKPool,
                 _dSwaVPool,
                 swaBt);
+            CaptureGpuHiddenStateAt(pos);
 
             return true;
         }
@@ -818,11 +873,25 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     _dSwaKPool,
                     _dSwaVPool,
                     swaBt);
+                CaptureGpuHiddenStateAt(startPos);
                 return true;
             }
 
             if (_supportsNativeBatchGemm)
             {
+                Span<float> hiddenOut = Span<float>.Empty;
+                float[]? targetHist = _pendingHiddenHistory;
+                if (targetHist == null && _historyEnabled)
+                    targetHist = _defaultGpuHiddenHistory ??= new float[checked(_maxSeqLen * _weights.EmbeddingLength)];
+                if (targetHist != null)
+                {
+                    int dim = _weights.EmbeddingLength;
+                    int off = startPos * dim;
+                    int needed = tokens.Length * dim;
+                    if (off + needed <= targetHist.Length)
+                        hiddenOut = targetHist.AsSpan(off, needed);
+                }
+
                 _gpuModel.ForwardPagedBatch(
                     tokens,
                     startPos,
@@ -835,7 +904,15 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     computeLogits && !logits.IsEmpty,
                     _dSwaKPool,
                     _dSwaVPool,
-                    swaBt);
+                    swaBt,
+                    hiddenOut);
+
+                if (!hiddenOut.IsEmpty)
+                {
+                    int dim = _weights.EmbeddingLength;
+                    _lastGpuHidden ??= new float[dim];
+                    hiddenOut.Slice((tokens.Length - 1) * dim, dim).CopyTo(_lastGpuHidden);
+                }
             }
             else
             {
@@ -855,6 +932,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                         _dSwaKPool,
                         _dSwaVPool,
                         swaBt);
+                    CaptureGpuHiddenStateAt(startPos + t);
                 }
             }
 
@@ -942,6 +1020,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     _dSwaKPool,
                     _dSwaVPool,
                     swaBt);
+                CaptureGpuHiddenStateAt(startPos + t);
             }
 
             return true;
@@ -1043,6 +1122,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     _dSwaKPool,
                     _dSwaVPool,
                     swaBt);
+                float[]? seqHist = (_pendingBatchHistories != null && b < _pendingBatchHistories.Count)
+                    ? _pendingBatchHistories[b]
+                    : null;
+                CaptureGpuHiddenStateAt(pos, seqHist);
             }
         }
 

@@ -171,6 +171,7 @@ public sealed class ContinuousBatchEngine : IDisposable
     public KvTierMode KvTierMode => _kvTierMode;
     public QuestKvStats? QuestKvStats => _questKvPool?.GetQuestStats();
     public bool IsClaspEnabled => _enableClasp && _runner.SupportsClaspSelfSpeculation;
+    public bool IsEagle3Enabled => _eagle3Configured;
     public int ActiveBatchSize => Volatile.Read(ref _activeSequenceCount);
     public int WaitingQueueLength => Volatile.Read(ref _waitingCount);
     public PagedBlockPool BlockPool => _pool;
@@ -388,6 +389,15 @@ public sealed class ContinuousBatchEngine : IDisposable
                 throw new FileNotFoundException($"EAGLE-3 sidecar GGUF not found: '{_eagle3SidecarPath}'.", _eagle3SidecarPath);
             }
 
+            ulong eagle3ReservedVramBytes = 0UL;
+            if (_eagle3SidecarPath != null)
+            {
+                long sidecarFileBytes = new FileInfo(_eagle3SidecarPath).Length;
+                // Reserve sidecar tensor footprint + 64 MiB scratch BEFORE sizing CudaExpertSlabCache so
+                // uploading CudaEagle3DraftHead never erodes Windows WDDM 512 MiB slab headroom.
+                eagle3ReservedVramBytes = (ulong)Math.Max(0L, sidecarFileBytes) + 64UL * 1024 * 1024;
+            }
+
             int runnerBatchCapacity = Math.Max(_maxBatchSize, _prefillChunkSize);
             if (runnerOverride != null)
             {
@@ -412,6 +422,7 @@ public sealed class ContinuousBatchEngine : IDisposable
                 maxConcurrentSequences: _maxBatchSize,
                 prefillPrecision: prefillPrecision,
                 strixe2ColdDir: strixe2ColdDir,
+                extraReservedVramBytes: eagle3ReservedVramBytes,
                 out var cudaRunner))
             {
                 _runner = cudaRunner;
@@ -472,7 +483,13 @@ public sealed class ContinuousBatchEngine : IDisposable
             if (_enableSpeculativeDecoding && _maxDraftTokens > 0 && _eagle3SidecarPath != null && _runner is IHiddenStateSource eagleTrunk)
             {
                 eagleTrunk.EnablePositionHistory();
-                var initialEagle = Eagle3DraftProvider.LoadFromSidecar(eagleTrunk, _weights, _eagle3SidecarPath);
+                var sharedGpu = (_runner as CudaPagedTransformerRunner)?.GpuContext;
+                var initialEagle = Eagle3DraftProvider.LoadFromSidecar(
+                    eagleTrunk,
+                    _weights,
+                    _eagle3SidecarPath,
+                    preferGpu: sharedGpu != null || _runner.IsGpuAccelerated,
+                    gpu: sharedGpu);
                 _eagle3Pool.Push(initialEagle);
                 _eagle3Configured = true;
             }
@@ -763,7 +780,7 @@ public sealed class ContinuousBatchEngine : IDisposable
 
         string reqId = $"req-{Guid.NewGuid():N}";
         var blockTable = new BlockTable(_pool);
-        bool captureHiddenStates = _mtpConfigured && RunnerSupportsHiddenStateForSequence(loraEntry?.Weights);
+        bool captureHiddenStates = (_mtpConfigured || _eagle3Configured) && RunnerSupportsHiddenStateForSequence(loraEntry?.Weights);
         SequenceState? state = null;
         float[]? rentedHidden = null;
 
@@ -1130,7 +1147,7 @@ public sealed class ContinuousBatchEngine : IDisposable
         int count = sequences.Count;
         if (count == 0) return;
 
-        float[]?[]? batchHistories = _mtpConfigured ? new float[]?[count] : null;
+        float[]?[]? batchHistories = (_mtpConfigured || _eagle3Configured) ? new float[]?[count] : null;
         for (int i = 0; i < count; i++)
         {
             var seq = sequences[i];
@@ -2119,7 +2136,13 @@ public sealed class ContinuousBatchEngine : IDisposable
         if (_eagle3SidecarPath == null || _runner is not IHiddenStateSource trunk)
             return null;
 
-        return Eagle3DraftProvider.LoadFromSidecar(trunk, _weights, _eagle3SidecarPath);
+        var sharedGpu = (_runner as CudaPagedTransformerRunner)?.GpuContext;
+        return Eagle3DraftProvider.LoadFromSidecar(
+            trunk,
+            _weights,
+            _eagle3SidecarPath,
+            preferGpu: sharedGpu != null || _runner.IsGpuAccelerated,
+            gpu: sharedGpu);
     }
 
     private int DraftWithClaspSelfSpeculation(

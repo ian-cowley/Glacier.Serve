@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.15.1 (2026-12-26)
+
+- **CUDA `P-EAGLE` / `EAGLE-3` Sidecar VRAM Budgeting & Live Hidden-State Capture:** Added `extraReservedVramBytes` to `CudaPagedTransformerRunner.TryCreate` so `ContinuousBatchEngine` deducts the EAGLE-3 sidecar footprint before sizing `CudaExpertSlabCache` (preserving `512 MiB` Windows WDDM headroom) and shares a single `GpuContext` with `Eagle3DraftProvider`; wired GPU hidden-state capture across `ForwardToken`, `ForwardPrefillChunk`, `VerifyDraftChunk`, and `ForwardBatch` plus `(_mtpConfigured || _eagle3Configured)` gates in `ContinuousBatchEngine`; exposed `IsEagle3Enabled`, `eagle3_rounds` (`/health`), and `glacier_eagle3_rounds_total` (`/metrics`); aligned `Glacier.Inference 1.18.2`.
+
 ## v1.15.0 (2026-12-26)
 
 - **Phase A3 + B1-CUDA Serving Wiring:** Wired CLaSp in-context layer-skip self-speculation (`enableClasp`, `ForwardCaptureLayerTrajectory`, `ForwardLayerSkipDraft`), `SageAttention2++` prefill (`PrefillAttentionPrecision.Sage2`), `P-EAGLE`/`EAGLE-3` GGUF sidecar drafting (`eagle3SidecarPath`), `FlatQuant` + `STRIXE2` `2.25 bpw` cold-expert `HTQ2` VRAM slabs (`strixe2ColdDir`), and `Quest` + `MFlashKV` RAM-tiered KV (`KvTierMode.RamQuest`) into `CudaPagedTransformerRunner`, `ContinuousBatchEngine`, `/health`, and `/metrics`; aligned `Glacier.Inference 1.18.0`.

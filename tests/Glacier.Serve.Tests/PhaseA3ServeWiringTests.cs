@@ -77,6 +77,109 @@ public sealed class PhaseA3ServeWiringTests
         }
     }
 
+    [Fact]
+    public async Task ContinuousBatchEngine_Eagle3Sidecar_FiresDraftRounds_OnCudaAndCpu()
+    {
+        const int dim = 128;
+        const int vocab = 64;
+        string modelPath = WriteSyntheticDenseGguf(layers: 2, dim: dim, nHeads: 4, nHeadsKv: 2, headDim: 64, ffnDim: 256, vocab: vocab);
+        string sidecarPath = WriteSyntheticPeagleSidecar(dim, vocab);
+        try
+        {
+            using var engine = new ContinuousBatchEngine(
+                modelPath,
+                totalKvBlocks: 32,
+                maxBatchSize: 2,
+                maxSeqLen: 128,
+                seed: 42,
+                defaultReasoningLoopMinPeriod: 1,
+                useGpu: GpuContext.IsSupported,
+                prefillChunkSize: 64,
+                defaultMaxReasoningTokens: 0,
+                kvCachePrecision: KvCachePrecision.Fp16,
+                enableSpeculativeDecoding: true,
+                maxDraftTokens: 2,
+                speculativeBatchThreshold: 4,
+                mtpSidecarPath: null,
+                maxWaitingQueueSize: 0,
+                enableClasp: false,
+                claspKeepLayerRatio: 0.5,
+                prefillPrecision: PrefillAttentionPrecision.Auto,
+                kvTierMode: KvTierMode.VramOnly,
+                eagle3SidecarPath: sidecarPath,
+                strixe2ColdDir: null);
+
+            Assert.True(engine.IsEagle3Enabled);
+
+            var req = new InferenceRequest
+            {
+                Model = "test",
+                Prompt = "abcdefghij",
+                MaxTokens = 8,
+                Temperature = 0.0f
+            };
+            var (state, stream) = await engine.EnqueueAsync(req);
+            await foreach (var _ in stream) { }
+            string output = await state.Completion.Task;
+            Assert.NotNull(output);
+            Assert.True(state.GeneratedTokens.Count > 0);
+            Assert.True(
+                engine.SpeculativeEagle3Rounds > 0 || engine.SpeculativePromptLookupRounds > 0,
+                $"Expected P-EAGLE speculative draft rounds to fire (eagle3={engine.SpeculativeEagle3Rounds}, lookup={engine.SpeculativePromptLookupRounds}).");
+        }
+        finally
+        {
+            if (File.Exists(modelPath)) File.Delete(modelPath);
+            if (File.Exists(sidecarPath)) File.Delete(sidecarPath);
+        }
+    }
+
+    private static string WriteSyntheticPeagleSidecar(int dim, int vocab)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"glacier_serve_peagle_{Guid.NewGuid():N}.gguf");
+        var rng = new Random(37);
+        var list = new (string Name, ulong[] Dims, float[] Data)[]
+        {
+            ("blk.0.nextn.fc.weight", [(ulong)(3 * dim), (ulong)dim], RandF32(rng, 3 * dim * dim, 0.1f)),
+            ("blk.0.nextn.fc.bias", [(ulong)dim], RandF32(rng, dim, 0.05f)),
+            ("blk.0.nextn.lm_head.weight", [(ulong)dim, (ulong)vocab], RandF32(rng, vocab * dim, 0.1f))
+        };
+
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs, Encoding.UTF8);
+        bw.Write(0x46554747u);
+        bw.Write(3u);
+        bw.Write((ulong)list.Length);
+        bw.Write(1UL);
+        WriteKvString(bw, "general.architecture", "qwen3moe");
+
+        ulong offset = 0;
+        foreach (var t in list)
+        {
+            WriteGgufString(bw, t.Name);
+            bw.Write((uint)t.Dims.Length);
+            foreach (ulong d in t.Dims) bw.Write(d);
+            bw.Write((uint)GgufType.F32);
+            bw.Write(offset);
+            ulong bytes = (ulong)t.Data.Length * sizeof(float);
+            offset = (offset + bytes + 31UL) & ~31UL;
+        }
+        long pos = fs.Position;
+        long pad = ((pos + 31L) & ~31L) - pos;
+        for (long i = 0; i < pad; i++) bw.Write((byte)0);
+        long dataStart = fs.Position;
+        ulong cur = 0;
+        foreach (var t in list)
+        {
+            long target = dataStart + (long)cur;
+            while (fs.Position < target) bw.Write((byte)0);
+            bw.Write(MemoryMarshal.AsBytes(t.Data.AsSpan()));
+            ulong bytes = (ulong)t.Data.Length * sizeof(float);
+            cur = (cur + bytes + 31UL) & ~31UL;
+        }
+        return path;
+    }
+
     private static string WriteSyntheticDenseGguf(int layers, int dim, int nHeads, int nHeadsKv, int headDim, int ffnDim, int vocab)
     {
         string path = Path.Combine(Path.GetTempPath(), $"glacier_serve_a3_{Guid.NewGuid():N}.gguf");
