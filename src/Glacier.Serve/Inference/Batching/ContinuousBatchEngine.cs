@@ -269,6 +269,7 @@ public sealed class ContinuousBatchEngine : IDisposable
                 _maxSeqLen,
                 runnerBatchCapacity,
                 kvCachePrecision,
+                maxConcurrentSequences: _maxBatchSize,
                 out var cudaRunner))
             {
                 _runner = cudaRunner;

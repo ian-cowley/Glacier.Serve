@@ -21,7 +21,7 @@ namespace Glacier.Serve.Inference.PagedAttention;
 /// </summary>
 public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHiddenStateSource, IPagedHiddenStateContext
 {
-    private const ulong SafetyVramHeadroomBytes = 64UL * 1024 * 1024;
+    private const ulong SafetyVramHeadroomBytes = 32UL * 1024 * 1024;
 
     private readonly GpuContext _gpu;
     private readonly Qwen2GpuModel _gpuModel;
@@ -231,6 +231,22 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         int maxSeqLen,
         int maxBatchSize,
         KvCachePrecision kvPrecision,
+        [NotNullWhen(true)] out CudaPagedTransformerRunner? runner) =>
+        TryCreate(weights, totalBlocks, blockSize, maxSeqLen, maxBatchSize, kvPrecision, maxConcurrentSequences: 0, out runner);
+
+    /// <summary>
+    /// Attempts to initialize a VRAM-resident CUDA PagedAttention runner with an explicit
+    /// <paramref name="maxConcurrentSequences"/> cap so compact SWA ring pools size strictly to active concurrency
+    /// instead of prefill chunk width.
+    /// </summary>
+    public static bool TryCreate(
+        ModelWeights weights,
+        int totalBlocks,
+        int blockSize,
+        int maxSeqLen,
+        int maxBatchSize,
+        KvCachePrecision kvPrecision,
+        int maxConcurrentSequences,
         [NotNullWhen(true)] out CudaPagedTransformerRunner? runner)
     {
         runner = null;
@@ -290,7 +306,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             int maxBlocksPerSeq = (maxSeqLen + blockSize - 1) / blockSize;
 
             int effectiveMaxBatch = Math.Max(maxBatchSize, Qwen2GpuModel.GetEffectiveBatchSize(weights));
-            int swaMaxSlots = Math.Max(1, maxBatchSize);
+            int swaMaxSlots = Math.Max(1, maxConcurrentSequences > 0 ? maxConcurrentSequences : maxBatchSize);
             int swaBlocksPerSeq = useCompactSwa
                 ? Math.Min(Math.Max(1, maxBlocksPerSeq), Qwen2GpuModel.GetSwaRingBlocksPerSequence(weights, blockSize))
                 : 0;
@@ -356,14 +372,6 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 return false;
             }
 
-            gpuModel = new Qwen2GpuModel(
-                gpu,
-                weights,
-                maxSeqLen: maxSeqLen,
-                kvPrecision: resolvedPrecision,
-                allocateContiguousKvCache: false,
-                reservedVramBytes: kvAndReserveBytes);
-
             dKPool = gpu.AllocateDevice(poolBytesK);
             dVPool = gpu.AllocateDevice(poolBytesV);
             dBlockTable = gpu.AllocateDevice(blockTableBytes);
@@ -400,6 +408,16 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     $"[CudaPagedTransformerRunner] Compact SWA-{weights.SlidingWindow} KV active: {fullLayers} full layers ({((ulong)poolBytesK + (ulong)poolBytesV) / (1024 * 1024)} MB) + {swaLayers} SWA ring layers ({((ulong)swaPoolBytesK + (ulong)swaPoolBytesV) / (1024 * 1024)} MB, {swaMaxSlots} slot(s) x {swaBlocksPerSeq} blocks).");
             }
             gpu.Synchronize();
+
+            // Allocate KV pools BEFORE Qwen2GpuModel so UploadTieredMoeExperts sees exact remaining free VRAM
+            // with KV already locked in device memory (only SafetyVramHeadroomBytes needs to be held back).
+            gpuModel = new Qwen2GpuModel(
+                gpu,
+                weights,
+                maxSeqLen: maxSeqLen,
+                kvPrecision: resolvedPrecision,
+                allocateContiguousKvCache: false,
+                reservedVramBytes: SafetyVramHeadroomBytes);
 
             long totalPoolBytes = checked((long)poolBytesK + (long)poolBytesV + (long)swaPoolBytesK + (long)swaPoolBytesV);
             long blockStrideK = checked((long)poolBytesK / totalBlocks);
