@@ -171,8 +171,16 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         _deviceKvPoolBytes = deviceKvPoolBytes;
         _blockByteStrideK = blockByteStrideK;
         _blockByteStrideV = blockByteStrideV;
-        BackendName = $"CUDA ({gpu.DeviceName})";
+        BackendName = weights.IsMoe
+            ? $"CUDA ({gpu.DeviceName}) [{(gpuModel.CpuMoeLayerCount > 0 ? "Tiered MoE" : "MoE")} {gpuModel.GpuMoeLayerCount}/{weights.BlockCount} GPU]"
+            : $"CUDA ({gpu.DeviceName})";
     }
+
+    /// <summary>
+    /// Diagnostic reason from the most recent failed <c>TryCreate</c> attempt on this process,
+    /// or <c>null</c> when the last attempt succeeded.
+    /// </summary>
+    public static string? LastFallbackReason { get; private set; }
 
     /// <summary>
     /// Attempts to initialize a VRAM-resident CUDA PagedAttention runner using <see cref="KvCachePrecision.Auto"/> (<see cref="KvCachePrecision.Fp16"/>).
@@ -201,24 +209,33 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         [NotNullWhen(true)] out CudaPagedTransformerRunner? runner)
     {
         runner = null;
+        LastFallbackReason = null;
         if (weights == null || totalBlocks <= 0 || blockSize <= 0 || maxSeqLen <= 0)
+        {
+            LastFallbackReason = "Invalid runner parameters (weights/blocks/maxSeqLen).";
             return false;
+        }
 
         KvCachePrecision resolvedPrecision = kvPrecision == KvCachePrecision.Auto ? KvCachePrecision.Fp16 : kvPrecision;
         if (resolvedPrecision is not (KvCachePrecision.Fp16 or KvCachePrecision.Q8_0 or KvCachePrecision.Q4_0))
         {
+            LastFallbackReason = $"KV cache precision '{resolvedPrecision}' requires CPU PagedTransformerRunner (CUDA supports Fp16, Q8_0, Q4_0).";
             GlacierDiagnostics.LogInformation(
-                $"[CudaPagedTransformerRunner] KV cache precision '{resolvedPrecision}' requires CPU PagedTransformerRunner; falling back to CPU.");
+                $"[CudaPagedTransformerRunner] {LastFallbackReason}");
             return false;
         }
 
         if (!GpuContext.IsSupported)
+        {
+            LastFallbackReason = "No supported NVIDIA CUDA GPU detected.";
             return false;
+        }
 
         if (!IsModelSupportedOnGpu(weights, out bool supportsNativeBatchGemm, out string? unsupportedReason))
         {
+            LastFallbackReason = unsupportedReason ?? "Model features unsupported on CUDA.";
             GlacierDiagnostics.LogInformation(
-                $"[CudaPagedTransformerRunner] Falling back to CPU PagedTransformerRunner: {unsupportedReason}");
+                $"[CudaPagedTransformerRunner] Falling back to CPU PagedTransformerRunner: {LastFallbackReason}");
             return false;
         }
 
@@ -244,14 +261,16 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             var (poolBytesK, poolBytesV) = Qwen2GpuModel.GetPagedPoolByteSizes(
                 totalBlocks, layers, headsKv, headDim, vHeadDim, blockSize, resolvedPrecision);
             nuint blockTableBytes = checked((nuint)((long)effectiveMaxBatch * Math.Max(1, maxBlocksPerSeq) * sizeof(int)));
-            ulong requiredBytes = estimatedModelBytes + poolBytesK + poolBytesV + blockTableBytes + SafetyVramHeadroomBytes;
+            ulong kvAndReserveBytes = (ulong)poolBytesK + (ulong)poolBytesV + (ulong)blockTableBytes + SafetyVramHeadroomBytes;
+            ulong requiredBytes = estimatedModelBytes + kvAndReserveBytes;
 
             var (freeBytes, _) = gpu.GetMemoryInfo();
             if (freeBytes < requiredBytes && kvPrecision == KvCachePrecision.Auto && resolvedPrecision == KvCachePrecision.Fp16)
             {
                 var (q8PoolK, q8PoolV) = Qwen2GpuModel.GetPagedPoolByteSizes(
                     totalBlocks, layers, headsKv, headDim, vHeadDim, blockSize, KvCachePrecision.Q8_0);
-                ulong q8RequiredBytes = estimatedModelBytes + q8PoolK + q8PoolV + blockTableBytes + SafetyVramHeadroomBytes;
+                ulong q8KvAndReserve = (ulong)q8PoolK + (ulong)q8PoolV + (ulong)blockTableBytes + SafetyVramHeadroomBytes;
+                ulong q8RequiredBytes = estimatedModelBytes + q8KvAndReserve;
                 if (freeBytes >= q8RequiredBytes)
                 {
                     GlacierDiagnostics.LogInformation(
@@ -259,14 +278,17 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     resolvedPrecision = KvCachePrecision.Q8_0;
                     poolBytesK = q8PoolK;
                     poolBytesV = q8PoolV;
+                    kvAndReserveBytes = q8KvAndReserve;
                     requiredBytes = q8RequiredBytes;
                 }
             }
 
             if (freeBytes < requiredBytes)
             {
+                LastFallbackReason =
+                    $"Insufficient free VRAM ({freeBytes / (1024 * 1024)} MB free < {requiredBytes / (1024 * 1024)} MB required; model+scratch={estimatedModelBytes / (1024 * 1024)} MB, kv={((ulong)poolBytesK + (ulong)poolBytesV) / (1024 * 1024)} MB [{resolvedPrecision}]).";
                 GlacierDiagnostics.LogWarning(
-                    $"[CudaPagedTransformerRunner] Insufficient free VRAM ({freeBytes / (1024 * 1024)} MB free < {requiredBytes / (1024 * 1024)} MB required; model+scratch={estimatedModelBytes / (1024 * 1024)} MB, kv={((ulong)poolBytesK + (ulong)poolBytesV) / (1024 * 1024)} MB [{resolvedPrecision}]); falling back to CPU.");
+                    $"[CudaPagedTransformerRunner] {LastFallbackReason} Falling back to CPU.");
                 gpu.Dispose();
                 return false;
             }
@@ -276,7 +298,8 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 weights,
                 maxSeqLen: maxSeqLen,
                 kvPrecision: resolvedPrecision,
-                allocateContiguousKvCache: false);
+                allocateContiguousKvCache: false,
+                reservedVramBytes: kvAndReserveBytes);
 
             dKPool = gpu.AllocateDevice(poolBytesK);
             dVPool = gpu.AllocateDevice(poolBytesV);
@@ -859,9 +882,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         supportsNativeBatchGemm = true;
         reason = null;
 
-        if (weights.IsMoe || weights.IsMla || weights.IsHybridSsm)
+        if (weights.IsMla || weights.IsHybridSsm)
         {
-            reason = "MoE, MLA, and Hybrid SSM architectures are not supported by the dense CUDA PagedAttention kernel.";
+            reason = "MLA and Hybrid SSM architectures are not supported by the Qwen2 CUDA PagedAttention kernel.";
             return false;
         }
 
@@ -887,11 +910,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             return false;
         }
 
-        if (weights.RopeDimensionCount != weights.HeadDim ||
-            weights.RopeFreqsWeight != null ||
-            weights.Gguf.RopeScalingType.Equals("yarn", StringComparison.OrdinalIgnoreCase))
+        if (weights.RopeDimensionCount != weights.HeadDim)
         {
-            reason = "Partial RoPE or YaRN frequency scaling requires CPU PagedTransformerRunner.";
+            reason = $"Partial RoPE (ropeDim={weights.RopeDimensionCount} != headDim={weights.HeadDim}) requires CPU PagedTransformerRunner.";
             return false;
         }
 
@@ -904,31 +925,73 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         for (int l = 0; l < weights.BlockCount; l++)
         {
             var lw = weights.Layers[l];
-            if (lw.HasFusedQkv || lw.HasFusedGateUp || lw.AttnSinksWeight != null || lw.AttnOutBias != null)
+            if (lw.HasFusedQkv || lw.HasFusedGateUp)
             {
-                reason = $"Layer {l} uses fused projections, attention sinks, or output bias unsupported on CUDA.";
+                reason = $"Layer {l} uses fused QKV or GateUp projections unsupported on CUDA.";
                 return false;
             }
 
             if (!IsSupportedGemvType(lw.QType) ||
                 !IsSupportedGemvType(lw.KType) ||
                 !IsSupportedGemvType(lw.VType) ||
-                !IsSupportedGemvType(lw.AttnOutType) ||
-                !IsSupportedGemvType(lw.FfnGateType) ||
-                !IsSupportedGemvType(lw.FfnUpType) ||
-                !IsSupportedGemvType(lw.FfnDownType))
+                !IsSupportedGemvType(lw.AttnOutType))
             {
-                reason = $"Layer {l} uses quantization types unsupported by CUDA GEMV.";
+                reason = $"Layer {l} uses attention quantization types unsupported by CUDA GEMV.";
                 return false;
             }
 
             if (!IsSupportedBatchGemmType(lw.QType) ||
                 !IsSupportedBatchGemmType(lw.KType) ||
                 !IsSupportedBatchGemmType(lw.VType) ||
-                !IsSupportedBatchGemmType(lw.AttnOutType) ||
-                !IsSupportedBatchGemmType(lw.FfnDownType))
+                !IsSupportedBatchGemmType(lw.AttnOutType))
             {
                 supportsNativeBatchGemm = false;
+            }
+
+            if (lw.IsMoe)
+            {
+                if (lw.FfnGateExpsWeight == null || lw.FfnUpExpsWeight == null || lw.FfnDownExpsWeight == null || lw.FfnGateInpWeight == null)
+                {
+                    reason = $"Layer {l} MoE uses fused gate_up experts or missing router unsupported on CUDA.";
+                    return false;
+                }
+
+                if (!IsSupportedGemvType(lw.FfnGateExpsType) ||
+                    !IsSupportedGemvType(lw.FfnUpExpsType) ||
+                    !IsSupportedGemvType(lw.FfnDownExpsType))
+                {
+                    reason = $"Layer {l} MoE uses expert quantization types unsupported by CUDA GEMV.";
+                    return false;
+                }
+
+                if (!IsSupportedBatchGemmType(lw.FfnGateExpsType) ||
+                    !IsSupportedBatchGemmType(lw.FfnUpExpsType) ||
+                    !IsSupportedBatchGemmType(lw.FfnDownExpsType))
+                {
+                    supportsNativeBatchGemm = false;
+                }
+
+                if (lw.FfnGateShexpWeight != null &&
+                    (!IsSupportedGemvType(lw.FfnGateShexpType) || !IsSupportedGemvType(lw.FfnUpShexpType) || !IsSupportedGemvType(lw.FfnDownShexpType)))
+                {
+                    reason = $"Layer {l} shared expert uses quantization types unsupported by CUDA GEMV.";
+                    return false;
+                }
+            }
+            else
+            {
+                if (!IsSupportedGemvType(lw.FfnGateType) ||
+                    !IsSupportedGemvType(lw.FfnUpType) ||
+                    !IsSupportedGemvType(lw.FfnDownType))
+                {
+                    reason = $"Layer {l} uses FFN quantization types unsupported by CUDA GEMV.";
+                    return false;
+                }
+
+                if (!IsSupportedBatchGemmType(lw.FfnDownType))
+                {
+                    supportsNativeBatchGemm = false;
+                }
             }
         }
 
@@ -941,63 +1004,18 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         GgufType.Q3_K or
         GgufType.Q6_K or
         GgufType.Q8_0 or
+        GgufType.MXFP4 or
         GgufType.F32;
 
     private static bool IsSupportedBatchGemmType(GgufType type) => type is
         GgufType.Q4_K or
         GgufType.Q5_K or
         GgufType.Q6_K or
-        GgufType.Q8_0;
+        GgufType.Q8_0 or
+        GgufType.MXFP4;
 
-    internal static ulong EstimateModelVramBytes(ModelWeights weights)
-    {
-        // Exact quantized byte footprint matching Qwen2GpuModel's uploaded tensors + single/batch/embd-cache scratch
-        int dim = weights.EmbeddingLength;
-        int ffn = weights.FeedForwardLength;
-        int headDim = weights.HeadDim;
-        int qDim = weights.HeadCount * headDim;
-        int kvDim = weights.HeadCountKv * headDim;
-        int maxAttnOut = Math.Max(dim, qDim);
-        int maxQ8K = Math.Max(dim, Math.Max(qDim, ffn));
-        int maxQ8KBlocks = (maxQ8K + 255) / 256;
-
-        ulong weightBytes = (ulong)dim * sizeof(float); // dOutNormWeight
-        weightBytes += (ulong)GgufTypes.GetRowBytes(weights.OutType, dim) * (ulong)weights.VocabSize;
-
-        for (int l = 0; l < weights.BlockCount; l++)
-        {
-            var lw = weights.Layers[l];
-            weightBytes += (ulong)dim * sizeof(float) * 2UL; // AttnNormWeight + FfnNormWeight
-            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.QType, dim) * (ulong)qDim;
-            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.KType, dim) * (ulong)kvDim;
-            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.VType, dim) * (ulong)kvDim;
-            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.AttnOutType, qDim) * (ulong)dim;
-            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.FfnGateType, dim) * (ulong)ffn;
-            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.FfnUpType, dim) * (ulong)ffn;
-            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.FfnDownType, ffn) * (ulong)dim;
-
-            if (lw.QBias != null) weightBytes += (ulong)qDim * sizeof(float);
-            if (lw.KBias != null) weightBytes += (ulong)kvDim * sizeof(float);
-            if (lw.VBias != null) weightBytes += (ulong)kvDim * sizeof(float);
-            if (lw.AttnQNormWeight != null) weightBytes += (ulong)headDim * sizeof(float);
-            if (lw.AttnKNormWeight != null) weightBytes += (ulong)headDim * sizeof(float);
-        }
-
-        ulong singleScratch =
-            (ulong)(dim * 4L + qDim + kvDim * 2L + maxAttnOut + ffn * 3L + weights.VocabSize + 1024L) * sizeof(float)
-            + (ulong)maxQ8K
-            + (ulong)(((maxQ8K + 31) / 32) * 8L);
-
-        ulong batchScratch = (ulong)Qwen2GpuModel.MaxBatchSize * (
-            (ulong)(dim * 4L + qDim + kvDim * 2L + maxAttnOut + ffn * 3L) * sizeof(float)
-            + (ulong)maxQ8K
-            + (ulong)(((maxQ8K + 31) / 32) * 8L)
-            + (ulong)maxQ8KBlocks * (sizeof(float) + 8UL * sizeof(short)));
-
-        ulong embdCache = 4096UL * (ulong)dim * sizeof(float);
-
-        return weightBytes + singleScratch + batchScratch + embdCache;
-    }
+    internal static ulong EstimateModelVramBytes(ModelWeights weights) =>
+        Qwen2GpuModel.EstimateNonExpertVramBytes(weights);
 
     public void Dispose()
     {
