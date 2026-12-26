@@ -12,7 +12,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Serve</PackageId>
-    <Version>1.14.0</Version>
+    <Version>1.14.1</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Ultra-low-latency, Native AOT web and ML/LLM inference microservices engine for .NET 10. Features PagedAttention, Continuous Iteration Batching, DynamicMicroBatcher (fixed + ragged), ModelRegistry (hot-swap, warmup, canary/shadow), TF Serving v1 &amp; KServe v2 REST/Binary/gRPC, SIMD HTTP delimiter scanning, zero-allocation Radix Tree routing, and Arrow/Polaris/Tensor streaming.</Description>
@@ -22,7 +22,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>http;web;api;vllm;ollama;kserve;tf-serving;grpc;micro-batching;model-registry;canary;paged-attention;continuous-batching;llm;inference;simd;radix-tree;arrow-ipc;storage;net10;aot;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.14.0: Enabled native NVIDIA CUDA PagedAttention serving for Tiered MoE (Qwen3-MoE, OpenAI gpt-oss MXFP4), YaRN RoPE models (DeepSeek-R1-0528-Qwen3-8B, gpt-oss), attention sinks, alternating sliding window, and attn_output.bias via Glacier.Inference 1.17.0; added CudaPagedTransformerRunner.LastFallbackReason diagnostics and VRAM-budgeted automatic GPU/CPU MoE layer placement.
+    <PackageReleaseNotes>v1.14.1: Added compact SWA ring-buffer KV pool allocation in CudaPagedTransformerRunner (cutting gpt-oss-20b 36K Q8_0 KV VRAM in half to fit 24/24 layers in 12 GB VRAM), trimmed redundant VRAM safety headroom, added IPagedModelRunner.SupportsPrefixCaching guard for compact SWA runners, and aligned Glacier.Inference 1.17.1 (fused MXFP4 CUDA kernels, fast 2-barrier Q8 CPU MoE, AVX2 VecDotMXFP4, OpenAI Harmony chat template/channel parser, and DeepSeek implicit &lt;/think&gt; extraction).
+v1.14.0: Enabled native NVIDIA CUDA PagedAttention serving for Tiered MoE (Qwen3-MoE, OpenAI gpt-oss MXFP4), YaRN RoPE models (DeepSeek-R1-0528-Qwen3-8B, gpt-oss), attention sinks, alternating sliding window, and attn_output.bias via Glacier.Inference 1.17.0; added CudaPagedTransformerRunner.LastFallbackReason diagnostics and VRAM-budgeted automatic GPU/CPU MoE layer placement.
 v1.13.4: Fixed CudaPagedTransformerRunner.EstimateModelVramBytes to compute exact quantized GGUF tensor bytes + Qwen2GpuModel scratch (eliminating ~1.8x VRAM overestimate that caused 8B Q4_K_M models to fall back to CPU-SIMD on 12 GB GPUs), added automatic Auto KV Fp16->Q8_0 step-down on tight VRAM, and enabled native Q5_K batched prefill GEMM.
 v1.13.3: Added optional escalateOnFail mode to PeerBounceService (with up to 1 local verify+repair check on the escalated critic response, zero cost when primary passes, and escalate_on_fail / escalations_triggered / escalations_succeeded counters on BounceStatusResponse).
 v1.13.2: Fixed PeerBounceService.ClassifyRequest precedence (FINAL_ANSWER, UnifiedDiff, Regex, SQL/raw-JSON before Python/C#/HLSL), tightened SandboxedProcessBounceVerifier.ExtractCodeBlock fallback to untagged blocks only, added UnifiedDiff/Regex verifiers, forwarded reasoning_effort/chat_template_kwargs/reasoning_content/timings across normal and Bypass paths, promoted valid &lt;tool_call&gt; from reasoning_content, prevented empty-assistant repair stubs, and added generic compiler/protocol repair hints.

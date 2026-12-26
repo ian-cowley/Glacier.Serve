@@ -24,6 +24,7 @@ public interface IPagedModelRunner : IDisposable
     int MaxSeqLen { get; }
     int MaxBatchSize { get; }
     KvCachePrecision KvPrecision => KvCachePrecision.Auto;
+    bool SupportsPrefixCaching => true;
 
     /// <summary>
     /// Evaluates a single token step at <paramref name="pos"/> for one sequence.

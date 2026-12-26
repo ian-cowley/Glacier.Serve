@@ -511,15 +511,18 @@ public sealed class M4bQuantizedKvCacheTests
             using var weights = new ModelWeights(gguf);
 
             Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", "1");
-            bool ok = CudaPagedTransformerRunner.TryCreate(weights, totalBlocks: 8, blockSize: 16, maxSeqLen: 64, maxBatchSize: 2, KvCachePrecision.Q8_0, out var runner);
+            bool ok = CudaPagedTransformerRunner.TryCreate(weights, totalBlocks: 32, blockSize: 16, maxSeqLen: 256, maxBatchSize: 2, KvCachePrecision.Q8_0, out var runner);
             Assert.True(ok, $"Expected CUDA TryCreate to succeed on gpt-oss MXFP4 MoE, fallback={CudaPagedTransformerRunner.LastFallbackReason}");
             Assert.NotNull(runner);
             using (runner)
             {
                 Assert.True(runner.IsGpuAccelerated);
+                Assert.True(runner.UsesCompactSwaKv);
+                Assert.False(runner.SupportsPrefixCaching);
                 Assert.Contains("Tiered MoE 1/2 GPU", runner.BackendName, StringComparison.Ordinal);
+                Assert.Contains("SWA-4", runner.BackendName, StringComparison.Ordinal);
 
-                using var pool = new PagedBlockPool(8, weights.BlockCount, weights.HeadCountKv, weights.HeadDim, blockSize: 16, allocateHostBuffers: false, kvPrecision: KvCachePrecision.Q8_0);
+                using var pool = new PagedBlockPool(32, weights.BlockCount, weights.HeadCountKv, weights.HeadDim, blockSize: 16, allocateHostBuffers: false, kvPrecision: KvCachePrecision.Q8_0);
                 var bt = new BlockTable(pool);
 
                 float[] logits = new float[weights.VocabSize];
