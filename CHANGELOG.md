@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.15.0 (2026-12-26)
+
+- **Phase A3 + B1-CUDA Serving Wiring:** Wired CLaSp in-context layer-skip self-speculation (`enableClasp`, `ForwardCaptureLayerTrajectory`, `ForwardLayerSkipDraft`), `SageAttention2++` prefill (`PrefillAttentionPrecision.Sage2`), `P-EAGLE`/`EAGLE-3` GGUF sidecar drafting (`eagle3SidecarPath`), `FlatQuant` + `STRIXE2` `2.25 bpw` cold-expert `HTQ2` VRAM slabs (`strixe2ColdDir`), and `Quest` + `MFlashKV` RAM-tiered KV (`KvTierMode.RamQuest`) into `CudaPagedTransformerRunner`, `ContinuousBatchEngine`, `/health`, and `/metrics`; aligned `Glacier.Inference 1.18.0`.
+
 ## v1.14.6 (2026-12-26)
 
 - Aligned `Glacier.Inference` (`1.17.7`, `PR #68`), bringing Milestone I3 kernels (`SageAttention2++` SmoothK INT8 `dp4a` prefill, GPU `P-EAGLE`/`EAGLE-3` draft head, `FlatQuant` Kronecker + frozen `STRIXE2` SoA HTQ2 cold-expert GEMV, and `Quest` + `MFlashKV` 2-layer async lookahead).

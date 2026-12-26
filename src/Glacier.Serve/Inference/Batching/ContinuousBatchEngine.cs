@@ -65,9 +65,16 @@ public sealed class ContinuousBatchEngine : IDisposable
     private readonly int _speculativeBatchThreshold;
     private readonly string? _mtpSidecarPath;
     private readonly bool _mtpConfigured;
+    private readonly string? _eagle3SidecarPath;
+    private readonly bool _eagle3Configured;
+    private readonly bool _enableClasp;
+    private readonly double _claspKeepLayerRatio;
+    private readonly KvTierMode _kvTierMode;
+    private readonly RamTieredQsaKvPool? _questKvPool;
     private readonly PromptLookupDraftProvider _promptLookupProvider;
     private readonly CostGatedDraftPolicy _draftPolicy;
     private readonly ConcurrentStack<MtpDraftProvider> _mtpPool = new();
+    private readonly ConcurrentStack<Eagle3DraftProvider> _eagle3Pool = new();
     private readonly ConcurrentStack<float[]> _hiddenHistoryPool = new();
 
     private sealed record LoadedLoraEntry(LoraAdapterWeights Weights, ulong InstanceId, string SourcePath);
@@ -91,6 +98,9 @@ public sealed class ContinuousBatchEngine : IDisposable
     private long _speculativeDraftTokensAccepted;
     private long _speculativePromptLookupRounds;
     private long _speculativeMtpRounds;
+    private long _speculativeClaspRounds;
+    private long _speculativeEagle3Rounds;
+    private long _claspSolveCount;
     private long _speculativeSerialFallbackRounds;
     private double _lastIterationMs;
     private volatile Exception? _faultException;
@@ -157,6 +167,10 @@ public sealed class ContinuousBatchEngine : IDisposable
             ? cuda.GetExpertSlabCacheStats()
             : null;
     public KvCachePrecision KvPrecision => _pool.Precision;
+    public PrefillAttentionPrecision PrefillPrecision => _runner.PrefillPrecision;
+    public KvTierMode KvTierMode => _kvTierMode;
+    public QuestKvStats? QuestKvStats => _questKvPool?.GetQuestStats();
+    public bool IsClaspEnabled => _enableClasp && _runner.SupportsClaspSelfSpeculation;
     public int ActiveBatchSize => Volatile.Read(ref _activeSequenceCount);
     public int WaitingQueueLength => Volatile.Read(ref _waitingCount);
     public PagedBlockPool BlockPool => _pool;
@@ -170,6 +184,9 @@ public sealed class ContinuousBatchEngine : IDisposable
     public long SpeculativeDraftTokensAccepted => Interlocked.Read(ref _speculativeDraftTokensAccepted);
     public long SpeculativePromptLookupRounds => Interlocked.Read(ref _speculativePromptLookupRounds);
     public long SpeculativeMtpRounds => Interlocked.Read(ref _speculativeMtpRounds);
+    public long SpeculativeClaspRounds => Interlocked.Read(ref _speculativeClaspRounds);
+    public long SpeculativeEagle3Rounds => Interlocked.Read(ref _speculativeEagle3Rounds);
+    public long ClaspSolveCount => Interlocked.Read(ref _claspSolveCount);
     public long SpeculativeSerialFallbackRounds => Interlocked.Read(ref _speculativeSerialFallbackRounds);
     public CostGatedDraftPolicy DraftPolicy => _draftPolicy;
     public double LastIterationMs => Volatile.Read(ref _lastIterationMs);
@@ -241,7 +258,61 @@ public sealed class ContinuousBatchEngine : IDisposable
             speculativeBatchThreshold,
             mtpSidecarPath,
             maxWaitingQueueSize,
-            runnerOverride: null)
+            runnerOverride: null,
+            enableClasp: false,
+            claspKeepLayerRatio: 0.5,
+            prefillPrecision: PrefillAttentionPrecision.Auto,
+            kvTierMode: KvTierMode.VramOnly,
+            eagle3SidecarPath: null,
+            strixe2ColdDir: null)
+    {
+    }
+
+    public ContinuousBatchEngine(
+        string modelPath,
+        int totalKvBlocks,
+        int maxBatchSize,
+        int maxSeqLen,
+        int? seed,
+        int defaultReasoningLoopMinPeriod,
+        bool useGpu,
+        int prefillChunkSize,
+        int defaultMaxReasoningTokens,
+        KvCachePrecision kvCachePrecision,
+        bool enableSpeculativeDecoding,
+        int maxDraftTokens,
+        int speculativeBatchThreshold,
+        string? mtpSidecarPath,
+        int maxWaitingQueueSize,
+        bool enableClasp,
+        double claspKeepLayerRatio = 0.5,
+        PrefillAttentionPrecision prefillPrecision = PrefillAttentionPrecision.Auto,
+        KvTierMode kvTierMode = KvTierMode.VramOnly,
+        string? eagle3SidecarPath = null,
+        string? strixe2ColdDir = null)
+        : this(
+            modelPath,
+            totalKvBlocks,
+            maxBatchSize,
+            maxSeqLen,
+            seed,
+            defaultReasoningLoopMinPeriod,
+            useGpu,
+            prefillChunkSize,
+            defaultMaxReasoningTokens,
+            kvCachePrecision,
+            enableSpeculativeDecoding,
+            maxDraftTokens,
+            speculativeBatchThreshold,
+            mtpSidecarPath,
+            maxWaitingQueueSize,
+            runnerOverride: null,
+            enableClasp: enableClasp,
+            claspKeepLayerRatio: claspKeepLayerRatio,
+            prefillPrecision: prefillPrecision,
+            kvTierMode: kvTierMode,
+            eagle3SidecarPath: eagle3SidecarPath,
+            strixe2ColdDir: strixe2ColdDir)
     {
     }
 
@@ -261,7 +332,13 @@ public sealed class ContinuousBatchEngine : IDisposable
         int speculativeBatchThreshold,
         string? mtpSidecarPath,
         int maxWaitingQueueSize,
-        IPagedModelRunner? runnerOverride)
+        IPagedModelRunner? runnerOverride,
+        bool enableClasp = false,
+        double claspKeepLayerRatio = 0.5,
+        PrefillAttentionPrecision prefillPrecision = PrefillAttentionPrecision.Auto,
+        KvTierMode kvTierMode = KvTierMode.VramOnly,
+        string? eagle3SidecarPath = null,
+        string? strixe2ColdDir = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
         ArgumentOutOfRangeException.ThrowIfLessThan(totalKvBlocks, 1);
@@ -291,16 +368,24 @@ public sealed class ContinuousBatchEngine : IDisposable
             });
             _defaultReasoningLoopMinPeriod = defaultReasoningLoopMinPeriod;
             _defaultMaxReasoningTokens = defaultMaxReasoningTokens;
-            _enableSpeculativeDecoding = enableSpeculativeDecoding;
+            _enableSpeculativeDecoding = enableSpeculativeDecoding || enableClasp;
             _maxDraftTokens = maxDraftTokens;
             _speculativeBatchThreshold = speculativeBatchThreshold;
             _mtpSidecarPath = string.IsNullOrWhiteSpace(mtpSidecarPath) ? null : mtpSidecarPath;
+            _eagle3SidecarPath = string.IsNullOrWhiteSpace(eagle3SidecarPath) ? null : eagle3SidecarPath;
+            _enableClasp = enableClasp;
+            _claspKeepLayerRatio = Math.Clamp(claspKeepLayerRatio, 0.1, 1.0);
+            _kvTierMode = kvTierMode;
             _promptLookupProvider = new PromptLookupDraftProvider(minMatchLength: 2, maxMatchLength: 4);
             _draftPolicy = new CostGatedDraftPolicy();
 
             if (_mtpSidecarPath != null && !File.Exists(_mtpSidecarPath))
             {
                 throw new FileNotFoundException($"MTP sidecar GGUF not found: '{_mtpSidecarPath}'.", _mtpSidecarPath);
+            }
+            if (_eagle3SidecarPath != null && !File.Exists(_eagle3SidecarPath))
+            {
+                throw new FileNotFoundException($"EAGLE-3 sidecar GGUF not found: '{_eagle3SidecarPath}'.", _eagle3SidecarPath);
             }
 
             int runnerBatchCapacity = Math.Max(_maxBatchSize, _prefillChunkSize);
@@ -325,6 +410,8 @@ public sealed class ContinuousBatchEngine : IDisposable
                 runnerBatchCapacity,
                 kvCachePrecision,
                 maxConcurrentSequences: _maxBatchSize,
+                prefillPrecision: prefillPrecision,
+                strixe2ColdDir: strixe2ColdDir,
                 out var cudaRunner))
             {
                 _runner = cudaRunner;
@@ -371,12 +458,34 @@ public sealed class ContinuousBatchEngine : IDisposable
                 }
             }
 
+            if (_kvTierMode == KvTierMode.RamQuest)
+            {
+                _questKvPool = RamTieredQsaKvPool.TryCreateForModel(
+                    _weights.BlockCount,
+                    _weights.HeadCountKv,
+                    _weights.HeadDim,
+                    _maxSeqLen,
+                    residentVramTokens: Math.Min(_maxSeqLen, 4096),
+                    precision: _pool.Precision);
+            }
+
+            if (_enableSpeculativeDecoding && _maxDraftTokens > 0 && _eagle3SidecarPath != null && _runner is IHiddenStateSource eagleTrunk)
+            {
+                eagleTrunk.EnablePositionHistory();
+                var initialEagle = Eagle3DraftProvider.LoadFromSidecar(eagleTrunk, _weights, _eagle3SidecarPath);
+                _eagle3Pool.Push(initialEagle);
+                _eagle3Configured = true;
+            }
+
             _loopTask = Task.Run(RunIterationLoopAsync);
         }
         catch
         {
             while (_mtpPool.TryPop(out var mtp))
                 mtp.Dispose();
+            while (_eagle3Pool.TryPop(out var e3))
+                e3.Dispose();
+            _questKvPool?.Dispose();
             _promptLookupProvider?.Dispose();
             _runner?.Dispose();
             _pool?.Dispose();
@@ -1141,18 +1250,33 @@ public sealed class ContinuousBatchEngine : IDisposable
                 }
 
                 DraftDecision decision = _draftPolicy.SelectRoute(maxDraftForSeq, hasMtp, lookupCandidateCount, matchLen);
+                bool useClaspFallback = false;
+                bool useEagle3Fallback = false;
                 if (decision.Route == DraftRoute.Serial || decision.DraftCount <= 0)
                 {
-                    Interlocked.Increment(ref _speculativeSerialFallbackRounds);
-                    serialBatch.Add(seq);
-                    continue;
+                    if (_eagle3Configured && allTokens.Length >= 2 && seq.HiddenStateHistory != null && RunnerSupportsHiddenStateForSequence(seq.LoraAdapter))
+                    {
+                        seq.Eagle3Drafter ??= RentOrCreateEagle3Provider();
+                        useEagle3Fallback = seq.Eagle3Drafter != null;
+                    }
+                    else if (_enableClasp && _runner.SupportsClaspSelfSpeculation && seq.LoraAdapter == null)
+                    {
+                        useClaspFallback = true;
+                    }
+
+                    if (!useClaspFallback && !useEagle3Fallback)
+                    {
+                        Interlocked.Increment(ref _speculativeSerialFallbackRounds);
+                        serialBatch.Add(seq);
+                        continue;
+                    }
                 }
 
                 bool isGreedy = seq.SamplingOptions.Temperature <= Sampler.GreedyTemperatureThreshold ||
                                 seq.SamplingOptions.TopK == 1;
 
                 int draftedCount;
-                if (decision.Route == DraftRoute.PromptLookup)
+                if (!useClaspFallback && !useEagle3Fallback && decision.Route == DraftRoute.PromptLookup)
                 {
                     draftedCount = Math.Min(decision.DraftCount, lookupCandidateCount);
                     if (!isGreedy && draftedCount > 0)
@@ -1168,7 +1292,7 @@ public sealed class ContinuousBatchEngine : IDisposable
                         }
                     }
                 }
-                else if (decision.Route == DraftRoute.Mtp && seq.MtpDrafter != null)
+                else if (!useClaspFallback && !useEagle3Fallback && decision.Route == DraftRoute.Mtp && seq.MtpDrafter != null)
                 {
                     hiddenCtx?.BindHiddenStateHistory(seq.HiddenStateHistory);
                     if (isGreedy)
@@ -1189,6 +1313,38 @@ public sealed class ContinuousBatchEngine : IDisposable
                             draftScratch,
                             draftProbsArr.AsSpan(0, decision.DraftCount * totalVocab));
                     }
+                }
+                else if (useEagle3Fallback && seq.Eagle3Drafter != null)
+                {
+                    hiddenCtx?.BindHiddenStateHistory(seq.HiddenStateHistory);
+                    if (isGreedy)
+                    {
+                        draftedCount = seq.Eagle3Drafter.Draft(allTokens, maxDraftForSeq, draftScratch);
+                    }
+                    else
+                    {
+                        draftProbsArr ??= ArrayPool<float>.Shared.Rent(_maxDraftTokens * totalVocab);
+                        Sampler draftSampler = seq.SequenceSampler ?? _sampler;
+                        draftedCount = seq.Eagle3Drafter.DraftWithProbabilities(
+                            allTokens,
+                            CollectionsMarshal.AsSpan(seq.GeneratedTokens),
+                            maxDraftForSeq,
+                            seq.SamplingOptions,
+                            draftSampler,
+                            totalVocab,
+                            draftScratch,
+                            draftProbsArr.AsSpan(0, maxDraftForSeq * totalVocab));
+                    }
+                }
+                else if (useClaspFallback)
+                {
+                    draftedCount = DraftWithClaspSelfSpeculation(
+                        seq,
+                        maxDraftForSeq,
+                        isGreedy,
+                        draftScratch,
+                        ref draftProbsArr,
+                        totalVocab);
                 }
                 else
                 {
@@ -1213,7 +1369,11 @@ public sealed class ContinuousBatchEngine : IDisposable
 
                 Interlocked.Increment(ref _speculativeSteps);
                 Interlocked.Add(ref _speculativeDraftTokensProposed, draftedCount);
-                if (decision.Route == DraftRoute.Mtp)
+                if (useClaspFallback)
+                    Interlocked.Increment(ref _speculativeClaspRounds);
+                else if (useEagle3Fallback)
+                    Interlocked.Increment(ref _speculativeEagle3Rounds);
+                else if (decision.Route == DraftRoute.Mtp)
                     Interlocked.Increment(ref _speculativeMtpRounds);
                 else
                     Interlocked.Increment(ref _speculativePromptLookupRounds);
@@ -1951,6 +2111,146 @@ public sealed class ContinuousBatchEngine : IDisposable
         return null;
     }
 
+    private Eagle3DraftProvider? RentOrCreateEagle3Provider()
+    {
+        if (_eagle3Pool.TryPop(out var cached))
+            return cached;
+
+        if (_eagle3SidecarPath == null || _runner is not IHiddenStateSource trunk)
+            return null;
+
+        return Eagle3DraftProvider.LoadFromSidecar(trunk, _weights, _eagle3SidecarPath);
+    }
+
+    private int DraftWithClaspSelfSpeculation(
+        SequenceState seq,
+        int maxDraftTokens,
+        bool isGreedy,
+        int[] draftOut,
+        ref float[]? draftProbsArr,
+        int totalVocab)
+    {
+        int layerCount = _runner.LayerCount;
+        int hiddenDim = _runner.HiddenDim;
+        if (layerCount < 2 || hiddenDim <= 0 || maxDraftTokens <= 0)
+            return 0;
+
+        int initialTokens = seq.BlockTable.TokenCount;
+        int basePos = seq.CurrentPos;
+        int count = Math.Min(maxDraftTokens, _maxSeqLen - basePos - 1);
+        if (count <= 0)
+            return 0;
+
+        float[] logitsBuf = ArrayPool<float>.Shared.Rent(totalVocab);
+        float[]? trajBuf = null;
+        try
+        {
+            Span<float> logitsSpan = logitsBuf.AsSpan(0, totalVocab);
+            bool needSolve = seq.ClaspActiveLayerMask == null || seq.ClaspRoundsSinceRefresh >= 16;
+
+            if (needSolve)
+            {
+                int trajLen = checked((layerCount + 1) * hiddenDim);
+                trajBuf = ArrayPool<float>.Shared.Rent(trajLen);
+                if (!_runner.ForwardCaptureLayerTrajectory(seq.LastToken, basePos, seq.BlockTable, _pool, trajBuf.AsSpan(0, trajLen), logitsSpan))
+                {
+                    seq.BlockTable.TruncateTo(initialTokens);
+                    return 0;
+                }
+
+                int kept = Math.Clamp((int)Math.Round(layerCount * _claspKeepLayerRatio), Math.Min(2, layerCount), layerCount);
+                var solved = ClaspLayerSkipSolver.Solve(trajBuf.AsSpan(0, trajLen), layerCount, hiddenDim, kept, keepFirstLayer: true, keepLastLayer: true);
+                seq.ClaspActiveLayerMask = solved.ActiveLayerMask;
+                seq.ClaspRoundsSinceRefresh = 0;
+                Interlocked.Increment(ref _claspSolveCount);
+            }
+            else
+            {
+                if (!_runner.ForwardLayerSkipDraft(seq.LastToken, basePos, seq.BlockTable, _pool, seq.ClaspActiveLayerMask!, logitsSpan))
+                {
+                    seq.BlockTable.TruncateTo(initialTokens);
+                    return 0;
+                }
+                seq.ClaspRoundsSinceRefresh++;
+            }
+
+            Sampler activeSampler = seq.SequenceSampler ?? _sampler;
+            int drafted = 0;
+            int nextTok;
+            int recentCap = seq.GeneratedTokens.Count + count;
+            int[]? rentedRecent = null;
+            Span<int> recentBuf = !isGreedy
+                ? (recentCap <= 256
+                    ? stackalloc int[recentCap]
+                    : (rentedRecent = ArrayPool<int>.Shared.Rent(recentCap)).AsSpan(0, recentCap))
+                : Span<int>.Empty;
+            int recentLen = 0;
+            if (!isGreedy)
+            {
+                CollectionsMarshal.AsSpan(seq.GeneratedTokens).CopyTo(recentBuf);
+                recentLen = seq.GeneratedTokens.Count;
+            }
+
+            try
+            {
+                for (int step = 0; step < count; step++)
+                {
+                    if (step > 0)
+                    {
+                        if (!_runner.ForwardLayerSkipDraft(draftOut[step - 1], basePos + step, seq.BlockTable, _pool, seq.ClaspActiveLayerMask!, logitsSpan))
+                            break;
+                    }
+
+                    if (isGreedy)
+                    {
+                        nextTok = SampleArgMax(logitsSpan);
+                    }
+                    else
+                    {
+                        draftProbsArr ??= ArrayPool<float>.Shared.Rent(_maxDraftTokens * totalVocab);
+                        Span<float> qRow = draftProbsArr.AsSpan(step * totalVocab, totalVocab);
+                        Sampler.ComputeFilteredDistribution(logitsSpan, seq.SamplingOptions, recentBuf.Slice(0, recentLen), qRow);
+                        nextTok = Sampler.SampleFromDistribution(qRow, activeSampler.Rng);
+                        if ((uint)nextTok >= (uint)totalVocab) nextTok = SampleArgMax(logitsSpan);
+                        recentBuf[recentLen++] = nextTok;
+                    }
+
+                    draftOut[step] = nextTok;
+                    drafted++;
+                }
+            }
+            finally
+            {
+                if (rentedRecent != null)
+                    ArrayPool<int>.Shared.Return(rentedRecent);
+            }
+
+            // Restore exact pre-draft BlockTable length so VerifyDraftChunk overwrites all trailing draft KV cleanly!
+            seq.BlockTable.TruncateTo(initialTokens);
+            return drafted;
+        }
+        finally
+        {
+            if (trajBuf != null) ArrayPool<float>.Shared.Return(trajBuf);
+            ArrayPool<float>.Shared.Return(logitsBuf);
+        }
+    }
+
+    private static int SampleArgMax(ReadOnlySpan<float> logits)
+    {
+        int bestIdx = 0;
+        float bestVal = float.NegativeInfinity;
+        for (int i = 0; i < logits.Length; i++)
+        {
+            if (logits[i] > bestVal)
+            {
+                bestVal = logits[i];
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
     private void RecycleSequenceResources(SequenceState seq)
     {
         if (seq.MtpDrafter != null)
@@ -1959,6 +2259,14 @@ public sealed class ContinuousBatchEngine : IDisposable
             _mtpPool.Push(seq.MtpDrafter);
             seq.MtpDrafter = null;
         }
+        if (seq.Eagle3Drafter != null)
+        {
+            seq.Eagle3Drafter.Reset();
+            _eagle3Pool.Push(seq.Eagle3Drafter);
+            seq.Eagle3Drafter = null;
+        }
+        seq.ClaspActiveLayerMask = null;
+        seq.ClaspRoundsSinceRefresh = 0;
         if (seq.HiddenStateHistory != null)
         {
             if (_hiddenHistoryPool.Count < _maxHiddenHistoryPoolSize)
@@ -2331,6 +2639,11 @@ public sealed class ContinuousBatchEngine : IDisposable
         {
             mtp.Dispose();
         }
+        while (_eagle3Pool.TryPop(out var e3))
+        {
+            e3.Dispose();
+        }
+        _questKvPool?.Dispose();
         _hiddenHistoryPool.Clear();
         _promptLookupProvider.Dispose();
         _runner.Dispose();

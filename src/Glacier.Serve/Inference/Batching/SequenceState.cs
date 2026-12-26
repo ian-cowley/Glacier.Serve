@@ -51,6 +51,9 @@ public sealed class SequenceState
     internal string? RawUserQueryForSleep { get; init; }
     internal float[]? HiddenStateHistory { get; set; }
     internal MtpDraftProvider? MtpDrafter { get; set; }
+    internal Eagle3DraftProvider? Eagle3Drafter { get; set; }
+    internal bool[]? ClaspActiveLayerMask { get; set; }
+    internal int ClaspRoundsSinceRefresh { get; set; }
 
     private ReasoningBudgetTracker _thinkTracker;
     private int _unbudgetedScannedTextLen;

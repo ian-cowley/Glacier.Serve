@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Inference.Hardware;
+using Glacier.Inference.Memory;
 using Glacier.Serve.Core;
 using Glacier.Serve.Inference.Batching;
 using Glacier.Serve.Serialization;
@@ -57,6 +58,7 @@ public static class MetricsEndpoint
             }
 
             var slabStats = engine?.ExpertSlabCacheStats;
+            var questStats = engine?.QuestKvStats;
             var health = new HealthCheckResponse
             {
                 Status = "ok",
@@ -75,6 +77,20 @@ public static class MetricsEndpoint
                 FatePrefetchesIssued = slabStats?.FatePrefetchesIssued,
                 FatePrefetchHits = slabStats?.FatePrefetchHits,
                 FateRecallPercent = slabStats.HasValue ? Math.Round(slabStats.Value.FateRecallPercent, 2) : null,
+                Strixe2ColdLayers = slabStats is { Strixe2ColdLayersRegistered: > 0 } ? slabStats.Value.Strixe2ColdLayersRegistered : null,
+                Strixe2Htq2Hits = slabStats is { Strixe2ColdLayersRegistered: > 0 } ? slabStats.Value.Strixe2Htq2SlabHits : null,
+                PrefillPrecision = engine != null && engine.PrefillPrecision != Glacier.Inference.Memory.PrefillAttentionPrecision.Auto
+                    ? engine.PrefillPrecision.ToDisplayName()
+                    : null,
+                KvTier = engine != null && engine.KvTierMode != Glacier.Inference.Memory.KvTierMode.VramOnly
+                    ? engine.KvTierMode.ToDisplayName()
+                    : null,
+                ClaspEnabled = engine?.IsClaspEnabled == true ? true : null,
+                ClaspRounds = engine?.IsClaspEnabled == true ? engine.SpeculativeClaspRounds : null,
+                Eagle3Rounds = engine != null && engine.SpeculativeEagle3Rounds > 0 ? engine.SpeculativeEagle3Rounds : null,
+                QuestPagesScored = questStats?.QuestPagesScored,
+                MFlashKvPrefetchesIssued = questStats?.LookaheadPrefetchesIssued,
+                MFlashKvPrefetchHits = questStats?.LookaheadPrefetchHits,
                 SleepState = engine?.SleepDaemon?.CurrentState.ToString(),
                 PendingDreams = engine?.SleepDaemon?.PendingDreamCount,
                 Devices = deviceStatuses,
@@ -129,6 +145,31 @@ public static class MetricsEndpoint
                     sb.AppendLine("# HELP glacier_fate_recall_percent Fate cross-layer top-K router prediction recall percentage");
                     sb.AppendLine("# TYPE glacier_fate_recall_percent gauge");
                     sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_fate_recall_percent {slab.FateRecallPercent:F2}"));
+
+                    if (slab.Strixe2ColdLayersRegistered > 0)
+                    {
+                        sb.AppendLine("# HELP glacier_strixe2_htq2_slab_hits_total Total STRIXE2 2.25 bpw HTQ2 cold-expert VRAM slab hits");
+                        sb.AppendLine("# TYPE glacier_strixe2_htq2_slab_hits_total counter");
+                        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_strixe2_htq2_slab_hits_total {slab.Strixe2Htq2SlabHits}"));
+                    }
+                }
+
+                if (engine.IsClaspEnabled)
+                {
+                    sb.AppendLine("# HELP glacier_clasp_rounds_total Total CLaSp in-context layer-skip self-speculation rounds");
+                    sb.AppendLine("# TYPE glacier_clasp_rounds_total counter");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_clasp_rounds_total {engine.SpeculativeClaspRounds}"));
+                }
+
+                if (engine.QuestKvStats is { } qStats)
+                {
+                    sb.AppendLine("# HELP glacier_quest_pages_scored_total Total KV pages scored via Quest min/max key bounds");
+                    sb.AppendLine("# TYPE glacier_quest_pages_scored_total counter");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_quest_pages_scored_total {qStats.QuestPagesScored}"));
+
+                    sb.AppendLine("# HELP glacier_mflashkv_prefetches_issued_total Total MFlashKV 2-layer async lookahead prefetches issued");
+                    sb.AppendLine("# TYPE glacier_mflashkv_prefetches_issued_total counter");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_mflashkv_prefetches_issued_total {qStats.LookaheadPrefetchesIssued}"));
                 }
 
                 if (engine.SleepDaemon is { } sleepDaemon)

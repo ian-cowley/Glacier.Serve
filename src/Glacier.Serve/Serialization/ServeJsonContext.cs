@@ -161,6 +161,36 @@ public sealed class HealthCheckResponse
     [JsonPropertyName("fate_recall_percent")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? FateRecallPercent { get; set; }
+    [JsonPropertyName("strixe2_cold_layers")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Strixe2ColdLayers { get; set; }
+    [JsonPropertyName("strixe2_htq2_hits")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Strixe2Htq2Hits { get; set; }
+    [JsonPropertyName("prefill_precision")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PrefillPrecision { get; set; }
+    [JsonPropertyName("kv_tier")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? KvTier { get; set; }
+    [JsonPropertyName("clasp_enabled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ClaspEnabled { get; set; }
+    [JsonPropertyName("clasp_rounds")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ClaspRounds { get; set; }
+    [JsonPropertyName("eagle3_rounds")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Eagle3Rounds { get; set; }
+    [JsonPropertyName("quest_pages_scored")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? QuestPagesScored { get; set; }
+    [JsonPropertyName("mflashkv_prefetches_issued")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MFlashKvPrefetchesIssued { get; set; }
+    [JsonPropertyName("mflashkv_prefetch_hits")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MFlashKvPrefetchHits { get; set; }
     [JsonPropertyName("sleep_state")] public string? SleepState { get; set; }
     [JsonPropertyName("pending_dreams")] public int? PendingDreams { get; set; }
     [JsonPropertyName("devices")] public List<AcceleratorDeviceStatus>? Devices { get; set; }
