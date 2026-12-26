@@ -701,7 +701,7 @@ public sealed class ContinuousBatchEngine : IDisposable
         matchedBlocks = 0;
         runningHash = loraEntry != null ? ComputeAdapterSeedHash(loraEntry.InstanceId, loraName!) : 0UL;
 
-        if (captureHiddenStates || fullBlocks <= 0)
+        if (captureHiddenStates || fullBlocks <= 0 || !_runner.SupportsPrefixCaching)
             return;
 
         Span<int> matchedBlockIds = stackalloc int[Math.Min(fullBlocks, 128)];
@@ -2177,7 +2177,9 @@ public sealed class ContinuousBatchEngine : IDisposable
                 hasTools = !string.IsNullOrEmpty(toolSys);
                 list = OpenAiToolCallHelper.InjectToolsIntoMessages(list, toolSys);
             }
-            bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _) || _tokenizer.TryGetTokenId("<|think|>", out _);
+            bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _)
+                || _tokenizer.TryGetTokenId("<|think|>", out _)
+                || (_tokenizer.TryGetTokenId("<|start|>", out _) && _tokenizer.TryGetTokenId("<|channel|>", out _));
             bool thinking = effectiveEnableThinking ?? hasThinkToken;
             if (effortMode == ServeReasoningEffortMode.Draft && thinking)
             {
@@ -2195,7 +2197,9 @@ public sealed class ContinuousBatchEngine : IDisposable
         {
             list.Add((m.Role, m.Content ?? string.Empty));
         }
-        bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _) || _tokenizer.TryGetTokenId("<|think|>", out _);
+        bool hasThinkToken = _tokenizer.TryGetTokenId("<think>", out _)
+            || _tokenizer.TryGetTokenId("<|think|>", out _)
+            || (_tokenizer.TryGetTokenId("<|start|>", out _) && _tokenizer.TryGetTokenId("<|channel|>", out _));
         bool thinking = effectiveEnableThinking ?? hasThinkToken;
         if (effortMode == ServeReasoningEffortMode.Draft && thinking)
         {

@@ -21,7 +21,7 @@ namespace Glacier.Serve.Inference.PagedAttention;
 /// </summary>
 public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHiddenStateSource, IPagedHiddenStateContext
 {
-    private const ulong SafetyVramHeadroomBytes = 128UL * 1024 * 1024;
+    private const ulong SafetyVramHeadroomBytes = 64UL * 1024 * 1024;
 
     private readonly GpuContext _gpu;
     private readonly Qwen2GpuModel _gpuModel;
@@ -37,10 +37,18 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     private readonly long _deviceKvPoolBytes;
     private readonly long _blockByteStrideK;
     private readonly long _blockByteStrideV;
+    private readonly bool _useCompactSwa;
+    private readonly int _swaMaxSlots;
+    private readonly Dictionary<BlockTable, int>? _swaSlotMap;
+    private readonly BlockTable?[]? _swaSlotOwners;
+    private int _swaNextSlot;
 
     private IntPtr _dKPool;
     private IntPtr _dVPool;
     private IntPtr _dBlockTable;
+    private IntPtr _dSwaKPool;
+    private IntPtr _dSwaVPool;
+    private IntPtr _dSwaBlockTable;
     private readonly int _totalBlocks;
     private readonly object _loraFallbackLock = new();
     private PagedTransformerRunner? _cpuLoraRunner;
@@ -60,6 +68,8 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     public bool SupportsNativeBatchGemm => _supportsNativeBatchGemm;
     public KvCachePrecision KvPrecision => _kvPrecision;
     public long DeviceKvPoolBytes => _deviceKvPoolBytes;
+    public bool SupportsPrefixCaching => !_useCompactSwa;
+    public bool UsesCompactSwaKv => _useCompactSwa;
 
     public bool SupportsHiddenStateCapture
     {
@@ -141,6 +151,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         IntPtr dKPool,
         IntPtr dVPool,
         IntPtr dBlockTable,
+        IntPtr dSwaKPool,
+        IntPtr dSwaVPool,
+        IntPtr dSwaBlockTable,
+        int swaMaxSlots,
         int totalBlocks,
         int blockSize,
         int maxSeqLen,
@@ -159,6 +173,16 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         _dKPool = dKPool;
         _dVPool = dVPool;
         _dBlockTable = dBlockTable;
+        _dSwaKPool = dSwaKPool;
+        _dSwaVPool = dSwaVPool;
+        _dSwaBlockTable = dSwaBlockTable;
+        _useCompactSwa = dSwaKPool != IntPtr.Zero && dSwaVPool != IntPtr.Zero && dSwaBlockTable != IntPtr.Zero;
+        _swaMaxSlots = Math.Max(1, swaMaxSlots);
+        if (_useCompactSwa && _swaMaxSlots > 1)
+        {
+            _swaSlotMap = new Dictionary<BlockTable, int>(_swaMaxSlots);
+            _swaSlotOwners = new BlockTable?[_swaMaxSlots];
+        }
         _totalBlocks = totalBlocks;
         _blockSize = blockSize;
         _maxSeqLen = maxSeqLen;
@@ -171,9 +195,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         _deviceKvPoolBytes = deviceKvPoolBytes;
         _blockByteStrideK = blockByteStrideK;
         _blockByteStrideV = blockByteStrideV;
+        string swaTag = _useCompactSwa ? $", SWA-{weights.SlidingWindow}" : string.Empty;
         BackendName = weights.IsMoe
-            ? $"CUDA ({gpu.DeviceName}) [{(gpuModel.CpuMoeLayerCount > 0 ? "Tiered MoE" : "MoE")} {gpuModel.GpuMoeLayerCount}/{weights.BlockCount} GPU]"
-            : $"CUDA ({gpu.DeviceName})";
+            ? $"CUDA ({gpu.DeviceName}) [{(gpuModel.CpuMoeLayerCount > 0 ? "Tiered MoE" : "MoE")} {gpuModel.GpuMoeLayerCount}/{weights.BlockCount} GPU{swaTag}]"
+            : (_useCompactSwa ? $"CUDA ({gpu.DeviceName}) [SWA-{weights.SlidingWindow}]" : $"CUDA ({gpu.DeviceName})");
     }
 
     /// <summary>
@@ -244,6 +269,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         IntPtr dKPool = IntPtr.Zero;
         IntPtr dVPool = IntPtr.Zero;
         IntPtr dBlockTable = IntPtr.Zero;
+        IntPtr dSwaKPool = IntPtr.Zero;
+        IntPtr dSwaVPool = IntPtr.Zero;
+        IntPtr dSwaBlockTable = IntPtr.Zero;
 
         try
         {
@@ -251,25 +279,58 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             CuDriver.CtxSetCurrent(gpu.Handle);
 
             int layers = weights.BlockCount;
+            int fullLayers = Qwen2GpuModel.CountFullAttentionLayers(weights);
+            int swaLayers = Qwen2GpuModel.CountSwaLayers(weights);
+            bool useCompactSwa = swaLayers > 0 && fullLayers > 0;
+            int pooledLayers = useCompactSwa ? fullLayers : layers;
+
             int headsKv = weights.HeadCountKv;
             int headDim = weights.HeadDim;
             int vHeadDim = weights.ValueDim > 0 ? weights.ValueDim : headDim;
             int maxBlocksPerSeq = (maxSeqLen + blockSize - 1) / blockSize;
 
-            int effectiveMaxBatch = Math.Max(maxBatchSize, Qwen2GpuModel.MaxBatchSize);
+            int effectiveMaxBatch = Math.Max(maxBatchSize, Qwen2GpuModel.GetEffectiveBatchSize(weights));
+            int swaMaxSlots = Math.Max(1, maxBatchSize);
+            int swaBlocksPerSeq = useCompactSwa
+                ? Math.Min(Math.Max(1, maxBlocksPerSeq), Qwen2GpuModel.GetSwaRingBlocksPerSequence(weights, blockSize))
+                : 0;
+            int totalSwaBlocks = useCompactSwa ? checked(swaMaxSlots * swaBlocksPerSeq) : 0;
+            // Only activate compact SWA pool when it strictly reduces SWA KV block footprint
+            if (useCompactSwa && totalSwaBlocks >= totalBlocks)
+            {
+                useCompactSwa = false;
+                pooledLayers = layers;
+                swaMaxSlots = 0;
+                swaBlocksPerSeq = 0;
+                totalSwaBlocks = 0;
+            }
+
             ulong estimatedModelBytes = EstimateModelVramBytes(weights);
             var (poolBytesK, poolBytesV) = Qwen2GpuModel.GetPagedPoolByteSizes(
-                totalBlocks, layers, headsKv, headDim, vHeadDim, blockSize, resolvedPrecision);
+                totalBlocks, pooledLayers, headsKv, headDim, vHeadDim, blockSize, resolvedPrecision);
+            var (swaPoolBytesK, swaPoolBytesV) = useCompactSwa
+                ? Qwen2GpuModel.GetPagedPoolByteSizes(totalSwaBlocks, swaLayers, headsKv, headDim, vHeadDim, blockSize, resolvedPrecision)
+                : ((nuint)0, (nuint)0);
             nuint blockTableBytes = checked((nuint)((long)effectiveMaxBatch * Math.Max(1, maxBlocksPerSeq) * sizeof(int)));
-            ulong kvAndReserveBytes = (ulong)poolBytesK + (ulong)poolBytesV + (ulong)blockTableBytes + SafetyVramHeadroomBytes;
+            nuint swaBlockTableBytes = useCompactSwa
+                ? checked((nuint)((long)swaMaxSlots * Math.Max(1, maxBlocksPerSeq) * sizeof(int)))
+                : (nuint)0;
+            ulong kvAndReserveBytes = (ulong)poolBytesK + (ulong)poolBytesV
+                + (ulong)swaPoolBytesK + (ulong)swaPoolBytesV
+                + (ulong)blockTableBytes + (ulong)swaBlockTableBytes
+                + SafetyVramHeadroomBytes;
             ulong requiredBytes = estimatedModelBytes + kvAndReserveBytes;
 
             var (freeBytes, _) = gpu.GetMemoryInfo();
             if (freeBytes < requiredBytes && kvPrecision == KvCachePrecision.Auto && resolvedPrecision == KvCachePrecision.Fp16)
             {
                 var (q8PoolK, q8PoolV) = Qwen2GpuModel.GetPagedPoolByteSizes(
-                    totalBlocks, layers, headsKv, headDim, vHeadDim, blockSize, KvCachePrecision.Q8_0);
-                ulong q8KvAndReserve = (ulong)q8PoolK + (ulong)q8PoolV + (ulong)blockTableBytes + SafetyVramHeadroomBytes;
+                    totalBlocks, pooledLayers, headsKv, headDim, vHeadDim, blockSize, KvCachePrecision.Q8_0);
+                var (q8SwaK, q8SwaV) = useCompactSwa
+                    ? Qwen2GpuModel.GetPagedPoolByteSizes(totalSwaBlocks, swaLayers, headsKv, headDim, vHeadDim, blockSize, KvCachePrecision.Q8_0)
+                    : ((nuint)0, (nuint)0);
+                ulong q8KvAndReserve = (ulong)q8PoolK + (ulong)q8PoolV + (ulong)q8SwaK + (ulong)q8SwaV
+                    + (ulong)blockTableBytes + (ulong)swaBlockTableBytes + SafetyVramHeadroomBytes;
                 ulong q8RequiredBytes = estimatedModelBytes + q8KvAndReserve;
                 if (freeBytes >= q8RequiredBytes)
                 {
@@ -278,6 +339,8 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     resolvedPrecision = KvCachePrecision.Q8_0;
                     poolBytesK = q8PoolK;
                     poolBytesV = q8PoolV;
+                    swaPoolBytesK = q8SwaK;
+                    swaPoolBytesV = q8SwaV;
                     kvAndReserveBytes = q8KvAndReserve;
                     requiredBytes = q8RequiredBytes;
                 }
@@ -286,7 +349,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             if (freeBytes < requiredBytes)
             {
                 LastFallbackReason =
-                    $"Insufficient free VRAM ({freeBytes / (1024 * 1024)} MB free < {requiredBytes / (1024 * 1024)} MB required; model+scratch={estimatedModelBytes / (1024 * 1024)} MB, kv={((ulong)poolBytesK + (ulong)poolBytesV) / (1024 * 1024)} MB [{resolvedPrecision}]).";
+                    $"Insufficient free VRAM ({freeBytes / (1024 * 1024)} MB free < {requiredBytes / (1024 * 1024)} MB required; model+scratch={estimatedModelBytes / (1024 * 1024)} MB, kv={((ulong)poolBytesK + (ulong)poolBytesV + (ulong)swaPoolBytesK + (ulong)swaPoolBytesV) / (1024 * 1024)} MB [{resolvedPrecision}]).";
                 GlacierDiagnostics.LogWarning(
                     $"[CudaPagedTransformerRunner] {LastFallbackReason} Falling back to CPU.");
                 gpu.Dispose();
@@ -308,9 +371,37 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             CuDriver.Check(CuDriver.MemsetD8(dKPool, 0, poolBytesK), "MemsetD8(dKPool)");
             CuDriver.Check(CuDriver.MemsetD8(dVPool, 0, poolBytesV), "MemsetD8(dVPool)");
             CuDriver.Check(CuDriver.MemsetD8(dBlockTable, 0, blockTableBytes), "MemsetD8(dBlockTable)");
+
+            if (useCompactSwa)
+            {
+                dSwaKPool = gpu.AllocateDevice(swaPoolBytesK);
+                dSwaVPool = gpu.AllocateDevice(swaPoolBytesV);
+                dSwaBlockTable = gpu.AllocateDevice(swaBlockTableBytes);
+                CuDriver.Check(CuDriver.MemsetD8(dSwaKPool, 0, swaPoolBytesK), "MemsetD8(dSwaKPool)");
+                CuDriver.Check(CuDriver.MemsetD8(dSwaVPool, 0, swaPoolBytesV), "MemsetD8(dSwaVPool)");
+
+                int stride = Math.Max(1, maxBlocksPerSeq);
+                int[] swaHostTable = new int[swaMaxSlots * stride];
+                for (int slot = 0; slot < swaMaxSlots; slot++)
+                {
+                    int basePhys = slot * swaBlocksPerSeq;
+                    int rowOff = slot * stride;
+                    for (int lb = 0; lb < stride; lb++)
+                    {
+                        swaHostTable[rowOff + lb] = basePhys + (lb % swaBlocksPerSeq);
+                    }
+                }
+                fixed (int* pSwaBt = swaHostTable)
+                {
+                    gpu.CopyToDevice(dSwaBlockTable, (IntPtr)pSwaBt, swaBlockTableBytes);
+                }
+
+                GlacierDiagnostics.LogInformation(
+                    $"[CudaPagedTransformerRunner] Compact SWA-{weights.SlidingWindow} KV active: {fullLayers} full layers ({((ulong)poolBytesK + (ulong)poolBytesV) / (1024 * 1024)} MB) + {swaLayers} SWA ring layers ({((ulong)swaPoolBytesK + (ulong)swaPoolBytesV) / (1024 * 1024)} MB, {swaMaxSlots} slot(s) x {swaBlocksPerSeq} blocks).");
+            }
             gpu.Synchronize();
 
-            long totalPoolBytes = checked((long)poolBytesK + (long)poolBytesV);
+            long totalPoolBytes = checked((long)poolBytesK + (long)poolBytesV + (long)swaPoolBytesK + (long)swaPoolBytesV);
             long blockStrideK = checked((long)poolBytesK / totalBlocks);
             long blockStrideV = checked((long)poolBytesV / totalBlocks);
 
@@ -321,6 +412,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 dKPool,
                 dVPool,
                 dBlockTable,
+                dSwaKPool,
+                dSwaVPool,
+                dSwaBlockTable,
+                swaMaxSlots,
                 totalBlocks,
                 blockSize,
                 maxSeqLen,
@@ -345,6 +440,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             {
                 if (gpu != null)
                 {
+                    if (dSwaBlockTable != IntPtr.Zero) gpu.FreeDevice(dSwaBlockTable);
+                    if (dSwaVPool != IntPtr.Zero) gpu.FreeDevice(dSwaVPool);
+                    if (dSwaKPool != IntPtr.Zero) gpu.FreeDevice(dSwaKPool);
                     if (dBlockTable != IntPtr.Zero) gpu.FreeDevice(dBlockTable);
                     if (dVPool != IntPtr.Zero) gpu.FreeDevice(dVPool);
                     if (dKPool != IntPtr.Zero) gpu.FreeDevice(dKPool);
@@ -408,6 +506,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         }
 
         UploadBlockTable(blockTable);
+        IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
         _gpuModel.ForwardPagedToken(
             token,
             pos,
@@ -417,7 +516,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             _blockSize,
             _kvPrecision,
             computeLogits ? logits : Span<float>.Empty,
-            computeLogits && !logits.IsEmpty);
+            computeLogits && !logits.IsEmpty,
+            _dSwaKPool,
+            _dSwaVPool,
+            swaBt);
 
         return true;
     }
@@ -474,6 +576,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         }
 
         UploadBlockTable(blockTable);
+        IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
 
         if (tokens.Length == 1)
         {
@@ -486,7 +589,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 _blockSize,
                 _kvPrecision,
                 computeLogits ? logits : Span<float>.Empty,
-                computeLogits && !logits.IsEmpty);
+                computeLogits && !logits.IsEmpty,
+                _dSwaKPool,
+                _dSwaVPool,
+                swaBt);
             return true;
         }
 
@@ -501,7 +607,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 _blockSize,
                 _kvPrecision,
                 computeLogits ? logits : Span<float>.Empty,
-                computeLogits && !logits.IsEmpty);
+                computeLogits && !logits.IsEmpty,
+                _dSwaKPool,
+                _dSwaVPool,
+                swaBt);
         }
         else
         {
@@ -517,7 +626,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     _blockSize,
                     _kvPrecision,
                     isLast ? logits : Span<float>.Empty,
-                    isLast);
+                    isLast,
+                    _dSwaKPool,
+                    _dSwaVPool,
+                    swaBt);
             }
         }
 
@@ -580,6 +692,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         }
 
         UploadBlockTable(blockTable);
+        IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
         for (int t = 0; t < tokens.Length; t++)
         {
             _gpuModel.ForwardPagedToken(
@@ -591,7 +704,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 _blockSize,
                 _kvPrecision,
                 logitsOut.Slice(t * _vocabSize, _vocabSize),
-                computeLogits: true);
+                computeLogits: true,
+                _dSwaKPool,
+                _dSwaVPool,
+                swaBt);
         }
 
         return true;
@@ -672,6 +788,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     : Span<float>.Empty;
 
                 IntPtr seqBlockTable = _dBlockTable + (b * _maxBlocksPerSeq * sizeof(int));
+                IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
 
                 _gpuModel.ForwardPagedToken(
                     tokens[b],
@@ -682,7 +799,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     _blockSize,
                     _kvPrecision,
                     seqLogits,
-                    computeLogits && !seqLogits.IsEmpty);
+                    computeLogits && !seqLogits.IsEmpty,
+                    _dSwaKPool,
+                    _dSwaVPool,
+                    swaBt);
             }
         }
 
@@ -859,6 +979,42 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                     kvPrecision: hostLoraPrecision);
             }
             return _hostLoraPool;
+        }
+    }
+
+    private IntPtr GetSwaBlockTablePtr(BlockTable blockTable)
+    {
+        if (!_useCompactSwa)
+            return IntPtr.Zero;
+        if (_swaMaxSlots <= 1 || _swaSlotMap == null || _swaSlotOwners == null)
+            return _dSwaBlockTable;
+
+        lock (_loraFallbackLock)
+        {
+            if (_swaSlotMap.TryGetValue(blockTable, out int existingSlot))
+                return _dSwaBlockTable + (nint)((long)existingSlot * Math.Max(1, _maxBlocksPerSeq) * sizeof(int));
+
+            int slot = -1;
+            for (int i = 0; i < _swaMaxSlots; i++)
+            {
+                var owner = _swaSlotOwners[i];
+                if (owner == null || owner.TokenCount == 0)
+                {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0)
+            {
+                slot = _swaNextSlot;
+                _swaNextSlot = (_swaNextSlot + 1) % _swaMaxSlots;
+            }
+            var prevOwner = _swaSlotOwners[slot];
+            if (prevOwner != null)
+                _swaSlotMap.Remove(prevOwner);
+            _swaSlotOwners[slot] = blockTable;
+            _swaSlotMap[blockTable] = slot;
+            return _dSwaBlockTable + (nint)((long)slot * Math.Max(1, _maxBlocksPerSeq) * sizeof(int));
         }
     }
 
@@ -1042,6 +1198,21 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         try
         {
             CuDriver.CtxSetCurrent(_gpu.Handle);
+            if (_dSwaBlockTable != IntPtr.Zero)
+            {
+                _gpu.FreeDevice(_dSwaBlockTable);
+                _dSwaBlockTable = IntPtr.Zero;
+            }
+            if (_dSwaVPool != IntPtr.Zero)
+            {
+                _gpu.FreeDevice(_dSwaVPool);
+                _dSwaVPool = IntPtr.Zero;
+            }
+            if (_dSwaKPool != IntPtr.Zero)
+            {
+                _gpu.FreeDevice(_dSwaKPool);
+                _dSwaKPool = IntPtr.Zero;
+            }
             if (_dBlockTable != IntPtr.Zero)
             {
                 _gpu.FreeDevice(_dBlockTable);

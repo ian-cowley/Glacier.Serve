@@ -143,12 +143,22 @@ public static class OpenAiEndpoints
                 {
                     string fullResponse = await state.Completion.Task.WaitAsync(requestCts.Token);
                     string? outContent = fullResponse;
+                    string? outReasoning = null;
                     string outReason = SanitizeFinishReason(state.FinishReason);
                     List<OpenAiToolCall>? outToolCalls = null;
-                    if (req.Tools.HasValue)
+                    bool hasReasoningMarkup = fullResponse.Contains("</think>", StringComparison.Ordinal)
+                        || fullResponse.Contains("<|channel|>", StringComparison.Ordinal)
+                        || fullResponse.Contains("<|channel>thought", StringComparison.Ordinal);
+
+                    if (req.Tools.HasValue || hasReasoningMarkup)
                     {
-                        var (cleanText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCalls(fullResponse);
-                        if (parsedCalls.Count > 0)
+                        var (cleanText, reasoningContent, parsedCalls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(fullResponse, req.Tools);
+                        outReasoning = reasoningContent;
+                        if (hasReasoningMarkup)
+                        {
+                            outContent = cleanText;
+                        }
+                        if (req.Tools.HasValue && parsedCalls.Count > 0)
                         {
                             outContent = string.IsNullOrEmpty(cleanText) ? null : cleanText;
                             outReason = "tool_calls";
@@ -188,7 +198,7 @@ public static class OpenAiEndpoints
                             new ChatChoice
                             {
                                 Index = 0,
-                                Message = new ChatMessage { Role = "assistant", Content = outContent, ToolCalls = outToolCalls },
+                                Message = new ChatMessage { Role = "assistant", Content = outContent, ReasoningContent = outReasoning, ToolCalls = outToolCalls },
                                 FinishReason = outReason
                             }
                         ],
