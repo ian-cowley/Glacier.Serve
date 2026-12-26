@@ -2,11 +2,61 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
-## Unreleased
+## v1.14.6 (2026-12-26)
 
-- **Strict JSON-Schema & Tool-Call Validation (`Glacier.Serve.Inference.Validation`):** Added zero-reflection `JsonSchemaValidator` (`type`, `required`, `properties`, `additionalProperties`, `enum`, `const`, length/numeric/item bounds, `anyOf`/`oneOf`/`allOf`, fenced JSON extraction) and `ToolCallContractValidator` for OpenAI/Anthropic tools and `response_format`, wired into non-streaming `/v1/chat/completions` (`X-Glacier-Tool-Valid`, `X-Glacier-Schema-Valid`).
-- **OOM-Safe VRAM & Concurrency Admission Queue (`InferenceAdmissionController`):** Added KV-cache VRAM reservation, concurrency limits, bounded FIFO queueing with timeouts (`429`), and explicit oversized-request failover signaling (`503` / Anthropic `529` with `FailoverTargetEndpoint`).
-- **Anthropic Messages API Parity (`AnthropicEndpoints`):** Added `MapAnthropicEndpoints` exposing `POST /v1/messages` (non-streaming, `tool_use`/`tool_result` conversion, `thinking` budgets, `X-Glacier-Tool-Valid`, exact streaming SSE event sequence) and `POST /v1/messages/count_tokens`.
+- Aligned `Glacier.Inference` (`1.17.7`, `PR #68`), bringing Milestone I3 kernels (`SageAttention2++` SmoothK INT8 `dp4a` prefill, GPU `P-EAGLE`/`EAGLE-3` draft head, `FlatQuant` Kronecker + frozen `STRIXE2` SoA HTQ2 cold-expert GEMV, and `Quest` + `MFlashKV` 2-layer async lookahead).
+
+## v1.14.5 (2026-12-26)
+
+- **True 3-bit TurboQuant KV & LeanAttention Stream-K (`PR #66`):** Enabled `KvCachePrecision.TurboQuant3` (`--kv-precision tq3`, `4.57x–5.22x` VRAM reduction vs FP16) and LeanAttention Stream-K split-sequence decode on `CudaPagedTransformerRunner` via `Glacier.Inference 1.17.6`.
+
+## v1.14.4 (2026-12-26)
+
+- **Fate Cross-Layer MoE Prefetch Telemetry (`PR #64`):** Surfaced `expert_slab_hit_percent`, `fate_prefetches_issued`, `fate_prefetch_hits`, and `fate_recall_percent` on `/health` and `/metrics` via `ContinuousBatchEngine.ExpertSlabCacheStats`; aligned `Glacier.Inference 1.17.5`.
+
+## v1.14.3 (2026-12-26)
+
+- **CUDA `ExpertSlabCache` Telemetry & Sticky Device-Lost Guard (`PR #62`):** Exposed `BackendName` + `GetExpertSlabCacheStats` on `CudaPagedTransformerRunner`, added atomic sticky GPU device-lost latch (`IPagedModelRunner.IsDeviceLost` / `GpuDeviceLostException`) with fail-fast HTTP `503 Service Unavailable` and structured SSE error payloads across `ContinuousBatchEngine` and `OpenAiEndpoints`, and aligned `Glacier.Inference 1.17.3`.
+
+## v1.14.2 (2026-12-26)
+
+- **KV-First Allocation & Compact SWA Pool Budgeting (`PR #60`):** Allocated CUDA PagedAttention KV pools before `Qwen2GpuModel` Tiered MoE upload and sized compact SWA ring pools strictly to `ContinuousBatchEngine` `maxConcurrentSequences` (fitting 24/24 `gpt-oss-20b-MXFP4` layers in 12 GB VRAM); aligned `Glacier.Inference 1.17.2` (SM80+ Tensor Core FlashAttention-2 Paged Prefill).
+
+## v1.14.1 (2026-12-26)
+
+- **Compact SWA-128 KV Pool & Harmony/DeepSeek Reasoning (`PR #58`):** Added compact SWA ring-buffer KV pool allocation in `CudaPagedTransformerRunner`, trimmed redundant VRAM safety headroom, added `IPagedModelRunner.SupportsPrefixCaching` guard for compact SWA runners, and aligned `Glacier.Inference 1.17.1` (OpenAI Harmony `reasoning_content`, DeepSeek implicit `</think>` extraction, fused MXFP4 CUDA kernels).
+
+## v1.14.0 (2026-12-26)
+
+- **CUDA PagedAttention for Tiered MoE, YaRN & `gpt-oss` MXFP4 (`PR #56`):** Enabled native NVIDIA CUDA PagedAttention serving for `Qwen3-MoE`, OpenAI `gpt-oss` MXFP4, YaRN RoPE models, attention sinks, alternating sliding window, and `attn_output.bias` via `Glacier.Inference 1.17.0`; added `CudaPagedTransformerRunner.LastFallbackReason` diagnostics and VRAM-budgeted GPU/CPU MoE placement.
+
+## v1.13.4 (2026-12-26)
+
+- **Exact Quantized VRAM Estimation & Auto KV Step-Down (`PR #54`):** Fixed `CudaPagedTransformerRunner.EstimateModelVramBytes` to sum exact quantized GGUF tensor bytes + `Qwen2GpuModel` scratch (eliminating ~1.8x VRAM overestimate on 8B `Q4_K_M` models), added automatic `Auto` KV `Fp16 -> Q8_0` step-down on tight VRAM, and enabled native `Q5_K` batched prefill GEMM.
+
+## v1.13.3 (2026-12-26)
+
+- **Bounce `escalateOnFail` Mode (`PR #52`):** Added optional `escalateOnFail` mode to `PeerBounceService` (up to 1 local verify+repair pass on the escalated critic response, zero cost when primary passes, plus `escalate_on_fail`, `escalations_triggered`, and `escalations_succeeded` counters on `BounceStatusResponse`).
+
+## v1.13.2 (2026-12-26)
+
+- **Peer Bounce Classification & Verifier Hardening (`PR #50`):** Fixed `PeerBounceService.ClassifyRequest` precedence (`FINAL_ANSWER`, `UnifiedDiff`, `Regex`, SQL/raw-JSON before Python/C#/HLSL), tightened `ExtractCodeBlock` fallback to untagged blocks only, added `UnifiedDiff`/`Regex` verifiers, forwarded `reasoning_effort`/`chat_template_kwargs`/`reasoning_content`/`timings` across normal and Bypass paths, promoted valid `<tool_call>` from `reasoning_content`, prevented empty-assistant repair stubs, and added generic compiler/protocol repair hints.
+
+## v1.13.1 (2026-12-25)
+
+- **Verify-First (Lazy-Critic) Bounce Mode (`PR #48`):** Added `verifyFirst` mode and telemetry to `PeerBounceService`, strict plain-text `FINAL_ANSWER` markdown hygiene rejection, and expanded generic `bpy`/CSS/JS classification in `ClassifyRequest`.
+
+## v1.13.0 (2026-12-25)
+
+- **Upgraded Bounce Runtime & Compiler Verifiers (`PR #46`):** Upgraded `SandboxedProcessBounceVerifier` and `PeerBounceService` with generic HTML/CSS/JS structure/CSS/inline-handler/DOM-ID checks, sandboxed Python runtime/doctest/prompt-example verification, C# security hygiene, optional direct DXC fallback, and critic-with-code repair loop (`45s` default critic timeout).
+- **Strict JSON-Schema & Tool-Call Validation (`PR #44`):** Added zero-reflection `JsonSchemaValidator` (`type`, `required`, `properties`, `additionalProperties`, `enum`, `const`, length/numeric/item bounds, `anyOf`/`oneOf`/`allOf`, fenced JSON extraction) and `ToolCallContractValidator` for OpenAI/Anthropic tools and `response_format`, wired into non-streaming `/v1/chat/completions` (`X-Glacier-Tool-Valid`, `X-Glacier-Schema-Valid`).
+- **OOM-Safe VRAM & Concurrency Admission Queue (`PR #44`):** Added `InferenceAdmissionController` with KV-cache VRAM reservation, concurrency limits, bounded FIFO queueing with timeouts (`429`), and explicit oversized-request failover signaling (`503` / Anthropic `529` with `FailoverTargetEndpoint`).
+- **Anthropic Messages API Parity (`PR #44`):** Added `MapAnthropicEndpoints` exposing `POST /v1/messages` (non-streaming, `tool_use`/`tool_result` conversion, `thinking` budgets, `X-Glacier-Tool-Valid`, exact streaming SSE event sequence) and `POST /v1/messages/count_tokens`.
+
+## v1.12.2 (2026-12-24)
+
+- **Qwen3-TTS Speech Endpoint Fields (`PR #40`):** Forwarded `instructions`, `locale`, `reference_audio_b64`, and `reference_text` on `POST /v1/audio/speech`; aligned `Glacier.Inference 1.16.2` and `Glacier.Media 1.4.0`.
+- **Test Stability (`PR #42`):** Eliminated enqueue timing race in speculative batch threshold tests via snapshot gating.
 
 ## v1.12.1 (2026-12-22)
 
