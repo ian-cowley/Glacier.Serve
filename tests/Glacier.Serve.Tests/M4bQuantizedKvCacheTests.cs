@@ -473,4 +473,186 @@ public sealed class M4bQuantizedKvCacheTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void CudaPagedTransformerRunner_LastFallbackReason_PopulatedOnUnsupportedPrecision()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"m4b_fallback_reason_{Guid.NewGuid():N}");
+        try
+        {
+            string ggufPath = M4bTestHelpers.CreateSyntheticDenseGguf(tempDir, dim: 128, ffnDim: 256, nHeads: 4, nHeadsKv: 2, headDim: 32, layers: 2);
+            using var gguf = GgufFile.Open(ggufPath);
+            using var weights = new ModelWeights(gguf);
+
+            bool ok = CudaPagedTransformerRunner.TryCreate(weights, totalBlocks: 8, blockSize: 16, maxSeqLen: 64, maxBatchSize: 2, KvCachePrecision.Fp32, out var runner);
+            Assert.False(ok);
+            Assert.Null(runner);
+            Assert.False(string.IsNullOrWhiteSpace(CudaPagedTransformerRunner.LastFallbackReason));
+            Assert.Contains("Fp32", CudaPagedTransformerRunner.LastFallbackReason, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Hardware", "Gpu")]
+    public void CudaPagedTransformerRunner_SupportsGptOss_Mxfp4_Yarn_Sinks_And_TieredMoe()
+    {
+        if (!Glacier.Inference.Gpu.GpuContext.IsSupported) return;
+
+        string path = Path.Combine(Path.GetTempPath(), $"m4b_cuda_gptoss_{Guid.NewGuid():N}.gguf");
+        string? prev = Environment.GetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS");
+        try
+        {
+            CreateSyntheticGptOssGguf(path);
+            using var gguf = GgufFile.Open(path);
+            using var weights = new ModelWeights(gguf);
+
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", "1");
+            bool ok = CudaPagedTransformerRunner.TryCreate(weights, totalBlocks: 8, blockSize: 16, maxSeqLen: 64, maxBatchSize: 2, KvCachePrecision.Q8_0, out var runner);
+            Assert.True(ok, $"Expected CUDA TryCreate to succeed on gpt-oss MXFP4 MoE, fallback={CudaPagedTransformerRunner.LastFallbackReason}");
+            Assert.NotNull(runner);
+            using (runner)
+            {
+                Assert.True(runner.IsGpuAccelerated);
+                Assert.Contains("Tiered MoE 1/2 GPU", runner.BackendName, StringComparison.Ordinal);
+
+                using var pool = new PagedBlockPool(8, weights.BlockCount, weights.HeadCountKv, weights.HeadDim, blockSize: 16, allocateHostBuffers: false, kvPrecision: KvCachePrecision.Q8_0);
+                var bt = new BlockTable(pool);
+
+                float[] logits = new float[weights.VocabSize];
+                Assert.True(runner.ForwardPrefillChunk([1, 2, 3, 4, 5], 0, bt, pool, logits));
+                for (int i = 0; i < logits.Length; i++) Assert.True(float.IsFinite(logits[i]));
+
+                runner.ForwardToken(6, 5, bt, pool, logits);
+                for (int i = 0; i < logits.Length; i++) Assert.True(float.IsFinite(logits[i]));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", prev);
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    private static unsafe void CreateSyntheticGptOssGguf(string path)
+    {
+        const int dim = 128, expFfn = 128, vocab = 64, layers = 2, heads = 4, headsKv = 2, headDim = 64, experts = 4, topK = 2;
+        int qDim = heads * headDim, kvDim = headsKv * headDim;
+        var rng = new Random(99);
+        var tensors = new System.Collections.Generic.List<(string Name, ulong[] Dims, GgufType Type, byte[] Data, long Offset)>();
+
+        void AddF32(string name, ulong[] dims, float scale = 0.2f, float off = 0f)
+        {
+            long n = 1; foreach (ulong d in dims) n *= (long)d;
+            byte[] b = new byte[n * 4];
+            var f = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(b.AsSpan());
+            for (int i = 0; i < n; i++) f[i] = off + ((float)rng.NextDouble() * 2f - 1f) * scale;
+            tensors.Add((name, dims, GgufType.F32, b, 0));
+        }
+
+        void AddQ8_0(string name, ulong[] dims, int kCols, int rows)
+        {
+            int nb = kCols / 32, rb = nb * 34;
+            byte[] b = new byte[(long)rows * rb];
+            fixed (byte* p = b)
+            {
+                for (int r = 0; r < rows; r++)
+                {
+                    var row = (Glacier.Inference.Quant.BlockQ8_0*)(p + (long)r * rb);
+                    for (int blk = 0; blk < nb; blk++)
+                    {
+                        row[blk].Delta = (Half)0.001f;
+                        for (int j = 0; j < 32; j++) row[blk].Qs[j] = (sbyte)rng.Next(-60, 61);
+                    }
+                }
+            }
+            tensors.Add((name, dims, GgufType.Q8_0, b, 0));
+        }
+
+        void AddMxfp4(string name, ulong[] dims, int kCols, int rows)
+        {
+            int nb = kCols / 32, rb = nb * 17;
+            byte[] b = new byte[(long)rows * rb];
+            for (int r = 0; r < rows; r++)
+                for (int blk = 0; blk < nb; blk++)
+                {
+                    int o = r * rb + blk * 17;
+                    b[o] = 124;
+                    for (int j = 0; j < 16; j++) b[o + 1 + j] = (byte)((rng.Next(0, 16) & 0xF) | ((rng.Next(0, 16) & 0xF) << 4));
+                }
+            tensors.Add((name, dims, GgufType.MXFP4, b, 0));
+        }
+
+        AddQ8_0("token_embd.weight", [(ulong)dim, (ulong)vocab], dim, vocab);
+        AddF32("output_norm.weight", [(ulong)dim], 0.1f, 1f);
+        AddQ8_0("output.weight", [(ulong)dim, (ulong)vocab], dim, vocab);
+
+        for (int l = 0; l < layers; l++)
+        {
+            AddF32($"blk.{l}.attn_norm.weight", [(ulong)dim], 0.1f, 1f);
+            AddQ8_0($"blk.{l}.attn_q.weight", [(ulong)dim, (ulong)qDim], dim, qDim);
+            AddQ8_0($"blk.{l}.attn_k.weight", [(ulong)dim, (ulong)kvDim], dim, kvDim);
+            AddQ8_0($"blk.{l}.attn_v.weight", [(ulong)dim, (ulong)kvDim], dim, kvDim);
+            AddQ8_0($"blk.{l}.attn_output.weight", [(ulong)qDim, (ulong)dim], qDim, dim);
+            AddF32($"blk.{l}.attn_q.bias", [(ulong)qDim], 0.05f);
+            AddF32($"blk.{l}.attn_k.bias", [(ulong)kvDim], 0.05f);
+            AddF32($"blk.{l}.attn_v.bias", [(ulong)kvDim], 0.05f);
+            AddF32($"blk.{l}.attn_output.bias", [(ulong)dim], 0.05f);
+            AddF32($"blk.{l}.attn_sinks.weight", [(ulong)heads], 0.4f, 0.4f);
+            AddF32($"blk.{l}.post_attention_norm.weight", [(ulong)dim], 0.1f, 1f);
+            AddF32($"blk.{l}.ffn_gate_inp.weight", [(ulong)dim, (ulong)experts], 0.5f);
+            AddF32($"blk.{l}.ffn_gate_inp.bias", [(ulong)experts], 0.2f);
+            AddMxfp4($"blk.{l}.ffn_gate_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts);
+            AddMxfp4($"blk.{l}.ffn_up_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts);
+            AddMxfp4($"blk.{l}.ffn_down_exps.weight", [(ulong)expFfn, (ulong)dim, (ulong)experts], expFfn, dim * experts);
+            AddF32($"blk.{l}.ffn_gate_exps.bias", [(ulong)expFfn, (ulong)experts], 0.05f);
+            AddF32($"blk.{l}.ffn_up_exps.bias", [(ulong)expFfn, (ulong)experts], 0.05f);
+            AddF32($"blk.{l}.ffn_down_exps.bias", [(ulong)dim, (ulong)experts], 0.05f);
+        }
+
+        var meta = new (string K, uint T, object V)[]
+        {
+            ("general.architecture", 8u, "gpt-oss"),
+            ("gpt-oss.block_count", 4u, (uint)layers),
+            ("gpt-oss.context_length", 4u, 2048u),
+            ("gpt-oss.embedding_length", 4u, (uint)dim),
+            ("gpt-oss.feed_forward_length", 4u, (uint)expFfn),
+            ("gpt-oss.expert_feed_forward_length", 4u, (uint)expFfn),
+            ("gpt-oss.expert_count", 4u, (uint)experts),
+            ("gpt-oss.expert_used_count", 4u, (uint)topK),
+            ("gpt-oss.attention.head_count", 4u, (uint)heads),
+            ("gpt-oss.attention.head_count_kv", 4u, (uint)headsKv),
+            ("gpt-oss.attention.key_length", 4u, (uint)headDim),
+            ("gpt-oss.attention.value_length", 4u, (uint)headDim),
+            ("gpt-oss.attention.sliding_window", 4u, 4u),
+            ("gpt-oss.rope.freq_base", 6u, 150000f),
+            ("gpt-oss.rope.scaling.type", 8u, "yarn"),
+            ("gpt-oss.rope.scaling.factor", 6u, 8f),
+            ("gpt-oss.rope.scaling.original_context_length", 4u, 64u),
+            ("gpt-oss.attention.layer_norm_rms_epsilon", 6u, 1e-5f),
+            ("general.alignment", 4u, 32u)
+        };
+
+        long off = 0;
+        for (int i = 0; i < tensors.Count; i++)
+        {
+            if (off % 32 != 0) off += 32 - (off % 32);
+            tensors[i] = (tensors[i].Name, tensors[i].Dims, tensors[i].Type, tensors[i].Data, off);
+            off += tensors[i].Data.Length;
+        }
+
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var bw = new BinaryWriter(fs, System.Text.Encoding.UTF8);
+        static void WriteStr(BinaryWriter w, string s) { var b = System.Text.Encoding.UTF8.GetBytes(s); w.Write((ulong)b.Length); w.Write(b); }
+        bw.Write(0x46554747u); bw.Write(3u); bw.Write((ulong)tensors.Count); bw.Write((ulong)meta.Length);
+        foreach (var (k, t, v) in meta) { WriteStr(bw, k); bw.Write(t); if (t == 4u) bw.Write((uint)v); else if (t == 6u) bw.Write((float)v); else WriteStr(bw, (string)v); }
+        foreach (var t in tensors) { WriteStr(bw, t.Name); bw.Write((uint)t.Dims.Length); foreach (ulong d in t.Dims) bw.Write(d); bw.Write((uint)t.Type); bw.Write((ulong)t.Offset); }
+        long pad = (32 - (fs.Position % 32)) % 32;
+        for (long i = 0; i < pad; i++) bw.Write((byte)0);
+        long dataStart = fs.Position;
+        foreach (var t in tensors) { while (fs.Position < dataStart + t.Offset) bw.Write((byte)0); bw.Write(t.Data); }
+    }
 }
