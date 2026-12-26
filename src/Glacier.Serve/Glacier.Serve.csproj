@@ -12,7 +12,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Serve</PackageId>
-    <Version>1.14.6</Version>
+    <Version>1.15.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Ultra-low-latency, Native AOT web and ML/LLM inference microservices engine for .NET 10. Features PagedAttention, Continuous Iteration Batching, DynamicMicroBatcher (fixed + ragged), ModelRegistry (hot-swap, warmup, canary/shadow), TF Serving v1 &amp; KServe v2 REST/Binary/gRPC, SIMD HTTP delimiter scanning, zero-allocation Radix Tree routing, and Arrow/Polaris/Tensor streaming.</Description>
@@ -22,7 +22,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>http;web;api;vllm;ollama;kserve;tf-serving;grpc;micro-batching;model-registry;canary;paged-attention;continuous-batching;llm;inference;simd;radix-tree;arrow-ipc;storage;net10;aot;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.14.6: Aligned Glacier.Inference 1.17.7 (Milestone I3: CUDA/HIP SageAttention2++ SmoothK INT8 dp4a prefill, GPU P-EAGLE / EAGLE-3 parallel fusion draft head, FlatQuant Kronecker rotation + frozen STRIXE2 SoA HTQ2 2.25 bpw cold-expert parser/GEMV, and Quest page-level min/max key-bound pruning + MFlashKV 2-layer async lookahead).
+    <PackageReleaseNotes>v1.15.0: Phase A3 + B1-CUDA Serving Wiring: Wired CLaSp in-context layer-skip self-speculation (enableClasp / ForwardCaptureLayerTrajectory / ForwardLayerSkipDraft), SageAttention2++ prefill (PrefillAttentionPrecision.Sage2), P-EAGLE/EAGLE-3 sidecar draft provider (eagle3SidecarPath), FlatQuant/STRIXE2 2.25 bpw cold-expert HTQ2 VRAM slabs (strixe2ColdDir), and Quest + MFlashKV RAM-tiered KV (KvTierMode.RamQuest) into CudaPagedTransformerRunner, ContinuousBatchEngine, /health, and /metrics; aligned Glacier.Inference 1.18.0.
+v1.14.6: Aligned Glacier.Inference 1.17.7 (Milestone I3: CUDA/HIP SageAttention2++ SmoothK INT8 dp4a prefill, GPU P-EAGLE / EAGLE-3 parallel fusion draft head, FlatQuant Kronecker rotation + frozen STRIXE2 SoA HTQ2 2.25 bpw cold-expert parser/GEMV, and Quest page-level min/max key-bound pruning + MFlashKV 2-layer async lookahead).
 v1.14.5: Enabled True 3-bit TurboQuant KV cache (KvCachePrecision.TurboQuant3 / --kv-precision tq3, 4.57x-5.22x VRAM reduction vs FP16) and LeanAttention Stream-K split-sequence decode on CudaPagedTransformerRunner via Glacier.Inference 1.17.6.
 v1.14.4: Surfaced Fate cross-layer MoE gate prefetch &amp; dynamic ExpertSlabCache telemetry (expert_slab_hit_percent, fate_prefetches_issued, fate_prefetch_hits, fate_recall_percent) on /health and /metrics via ContinuousBatchEngine.ExpertSlabCacheStats, and aligned Glacier.Inference 1.17.5 (Fate cross-layer MoE prefetch, CLaSp in-context layer-skip self-speculation, and 4-lane Q8_1 dp4a MXFP4/Q8_0 CUDA kernels).
 v1.14.3: Surfaced Strata-style CUDA ExpertSlabCache status and telemetry on CudaPagedTransformerRunner (BackendName + GetExpertSlabCacheStats), added atomic sticky GPU device-lost latch (IPagedModelRunner.IsDeviceLost / GpuDeviceLostException) with fail-fast HTTP 503 Service Unavailable and structured SSE error payloads across ContinuousBatchEngine &amp; OpenAiEndpoints, and aligned Glacier.Inference 1.17.3 (Zero-Sync Multi-Expert MXFP4/Q4_K/Q8_0 MoE + CudaExpertSlabCache).

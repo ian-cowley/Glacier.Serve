@@ -69,8 +69,12 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     public int MaxBatchSize => _maxBatchSize;
     public bool SupportsNativeBatchGemm => _supportsNativeBatchGemm;
     public KvCachePrecision KvPrecision => _kvPrecision;
+    public PrefillAttentionPrecision PrefillPrecision => _gpuModel.PrefillPrecision;
     public long DeviceKvPoolBytes => _deviceKvPoolBytes;
     public bool SupportsPrefixCaching => !_useCompactSwa;
+    public bool SupportsClaspSelfSpeculation => !_disposed && !IsDeviceLost && _weights.BlockCount >= 2;
+    public bool IsFlatQuantEnabled => _gpuModel.IsFlatQuantEnabled;
+    public int LayerCount => _weights.BlockCount;
     public bool UsesCompactSwaKv => _useCompactSwa;
     public bool UsesExpertSlabCache => _gpuModel.UsesExpertSlabCache;
     public ExpertSlabCacheStats GetExpertSlabCacheStats() => _gpuModel.GetExpertSlabCacheStats();
@@ -288,6 +292,34 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         int maxBatchSize,
         KvCachePrecision kvPrecision,
         int maxConcurrentSequences,
+        [NotNullWhen(true)] out CudaPagedTransformerRunner? runner) =>
+        TryCreate(
+            weights,
+            totalBlocks,
+            blockSize,
+            maxSeqLen,
+            maxBatchSize,
+            kvPrecision,
+            maxConcurrentSequences,
+            PrefillAttentionPrecision.Auto,
+            strixe2ColdDir: null,
+            out runner);
+
+    /// <summary>
+    /// Attempts to initialize a VRAM-resident CUDA PagedAttention runner with explicit
+    /// <paramref name="prefillPrecision"/> (e.g. <see cref="PrefillAttentionPrecision.Sage2"/>) and optional
+    /// <paramref name="strixe2ColdDir"/> for frozen <c>#304</c> <c>STRIXE2</c> cold-expert <c>HTQ2</c> VRAM slabs.
+    /// </summary>
+    public static bool TryCreate(
+        ModelWeights weights,
+        int totalBlocks,
+        int blockSize,
+        int maxSeqLen,
+        int maxBatchSize,
+        KvCachePrecision kvPrecision,
+        int maxConcurrentSequences,
+        PrefillAttentionPrecision prefillPrecision,
+        string? strixe2ColdDir,
         [NotNullWhen(true)] out CudaPagedTransformerRunner? runner)
     {
         runner = null;
@@ -466,6 +498,15 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 kvPrecision: resolvedPrecision,
                 allocateContiguousKvCache: false,
                 reservedVramBytes: SafetyVramHeadroomBytes);
+            gpuModel.PrefillPrecision = prefillPrecision;
+            if (!string.IsNullOrWhiteSpace(strixe2ColdDir))
+            {
+                int strixeLayers = gpuModel.AttachStrixe2ColdDirectory(strixe2ColdDir);
+                if (strixeLayers > 0)
+                {
+                    GlacierDiagnostics.LogInformation($"[CudaPagedTransformerRunner] Attached {strixeLayers} STRIXE2 cold-expert HTQ2 layer(s) from '{strixe2ColdDir}'.");
+                }
+            }
 
             long totalPoolBytes = checked((long)poolBytesK + (long)poolBytesV + (long)swaPoolBytesK + (long)swaPoolBytesV);
             long blockStrideK = checked((long)poolBytesK / totalBlocks);
@@ -595,6 +636,112 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         catch (Exception ex) when (IsFatalCudaDeviceException(ex))
         {
             LatchDeviceLost($"CUDA execution fault in ForwardToken: {ex.Message}", ex);
+            throw new GpuDeviceLostException(_deviceLostReason!, ex);
+        }
+    }
+
+    public bool ForwardCaptureLayerTrajectory(
+        int token,
+        int pos,
+        BlockTable blockTable,
+        PagedBlockPool pool,
+        Span<float> flatTrajectoryOut,
+        Span<float> logitsOut)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfDeviceLost();
+        if (pos < 0 || pos >= _maxSeqLen)
+            throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Token position {pos} exceeds valid sequence range [0, {_maxSeqLen - 1}].");
+        ValidatePoolPrecision(pool);
+
+        try
+        {
+            EnsureEnginePoolForkMirror(pool);
+            CuDriver.CtxSetCurrent(_gpu.Handle);
+
+            if (pos == blockTable.TokenCount)
+            {
+                if (!blockTable.AppendToken(out _, out _))
+                    return false;
+            }
+            else if (pos > blockTable.TokenCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Cannot evaluate non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
+            }
+
+            UploadBlockTable(blockTable);
+            IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
+            _gpuModel.ForwardCaptureLayerTrajectoryPaged(
+                token,
+                pos,
+                _dKPool,
+                _dVPool,
+                _dBlockTable,
+                _blockSize,
+                _kvPrecision,
+                flatTrajectoryOut,
+                logitsOut,
+                _dSwaKPool,
+                _dSwaVPool,
+                swaBt);
+            return true;
+        }
+        catch (Exception ex) when (IsFatalCudaDeviceException(ex))
+        {
+            LatchDeviceLost($"CUDA execution fault in ForwardCaptureLayerTrajectory: {ex.Message}", ex);
+            throw new GpuDeviceLostException(_deviceLostReason!, ex);
+        }
+    }
+
+    public bool ForwardLayerSkipDraft(
+        int token,
+        int pos,
+        BlockTable blockTable,
+        PagedBlockPool pool,
+        ReadOnlySpan<bool> activeLayerMask,
+        Span<float> logitsOut)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfDeviceLost();
+        if (pos < 0 || pos >= _maxSeqLen)
+            throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Token position {pos} exceeds valid sequence range [0, {_maxSeqLen - 1}].");
+        ValidatePoolPrecision(pool);
+
+        try
+        {
+            EnsureEnginePoolForkMirror(pool);
+            CuDriver.CtxSetCurrent(_gpu.Handle);
+
+            if (pos == blockTable.TokenCount)
+            {
+                if (!blockTable.AppendToken(out _, out _))
+                    return false;
+            }
+            else if (pos > blockTable.TokenCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Cannot evaluate non-contiguous position {pos} when BlockTable has {blockTable.TokenCount} tokens.");
+            }
+
+            UploadBlockTable(blockTable);
+            IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
+            _gpuModel.ForwardLayerSkipPaged(
+                token,
+                pos,
+                _dKPool,
+                _dVPool,
+                _dBlockTable,
+                _blockSize,
+                _kvPrecision,
+                activeLayerMask,
+                logitsOut,
+                _dSwaKPool,
+                _dSwaVPool,
+                swaBt);
+            return true;
+        }
+        catch (Exception ex) when (IsFatalCudaDeviceException(ex))
+        {
+            LatchDeviceLost($"CUDA execution fault in ForwardLayerSkipDraft: {ex.Message}", ex);
             throw new GpuDeviceLostException(_deviceLostReason!, ex);
         }
     }

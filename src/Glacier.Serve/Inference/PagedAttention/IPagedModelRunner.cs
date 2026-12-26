@@ -24,9 +24,39 @@ public interface IPagedModelRunner : IDisposable
     int MaxSeqLen { get; }
     int MaxBatchSize { get; }
     KvCachePrecision KvPrecision => KvCachePrecision.Auto;
+    PrefillAttentionPrecision PrefillPrecision => PrefillAttentionPrecision.Auto;
     bool SupportsPrefixCaching => true;
+    bool SupportsClaspSelfSpeculation => false;
+    bool IsFlatQuantEnabled => false;
+    int LayerCount => 0;
+    int HiddenDim => 0;
     bool IsDeviceLost => false;
     string? DeviceLostReason => null;
+
+    /// <summary>
+    /// CLaSp (arXiv:2505.24178) full-layer trajectory capture for a single token at <paramref name="pos"/>.
+    /// Returns <c>false</c> if unsupported or if physical block allocation fails.
+    /// </summary>
+    bool ForwardCaptureLayerTrajectory(
+        int token,
+        int pos,
+        BlockTable blockTable,
+        PagedBlockPool pool,
+        Span<float> flatTrajectoryOut,
+        Span<float> logitsOut) => false;
+
+    /// <summary>
+    /// CLaSp (arXiv:2505.24178) fast layer-skipping draft step running strictly layers where
+    /// <paramref name="activeLayerMask"/>[l] is <c>true</c>.
+    /// Returns <c>false</c> if unsupported or if physical block allocation fails.
+    /// </summary>
+    bool ForwardLayerSkipDraft(
+        int token,
+        int pos,
+        BlockTable blockTable,
+        PagedBlockPool pool,
+        ReadOnlySpan<bool> activeLayerMask,
+        Span<float> logitsOut) => false;
 
     /// <summary>
     /// Evaluates a single token step at <paramref name="pos"/> for one sequence.
