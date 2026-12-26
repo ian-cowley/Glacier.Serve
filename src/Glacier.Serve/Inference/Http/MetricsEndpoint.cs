@@ -87,7 +87,7 @@ public static class MetricsEndpoint
                     : null,
                 ClaspEnabled = engine?.IsClaspEnabled == true ? true : null,
                 ClaspRounds = engine?.IsClaspEnabled == true ? engine.SpeculativeClaspRounds : null,
-                Eagle3Rounds = engine != null && engine.SpeculativeEagle3Rounds > 0 ? engine.SpeculativeEagle3Rounds : null,
+                Eagle3Rounds = engine?.IsEagle3Enabled == true ? engine.SpeculativeEagle3Rounds : null,
                 QuestPagesScored = questStats?.QuestPagesScored,
                 MFlashKvPrefetchesIssued = questStats?.LookaheadPrefetchesIssued,
                 MFlashKvPrefetchHits = questStats?.LookaheadPrefetchHits,
@@ -159,6 +159,13 @@ public static class MetricsEndpoint
                     sb.AppendLine("# HELP glacier_clasp_rounds_total Total CLaSp in-context layer-skip self-speculation rounds");
                     sb.AppendLine("# TYPE glacier_clasp_rounds_total counter");
                     sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_clasp_rounds_total {engine.SpeculativeClaspRounds}"));
+                }
+
+                if (engine.IsEagle3Enabled)
+                {
+                    sb.AppendLine("# HELP glacier_eagle3_rounds_total Total P-EAGLE / EAGLE-3 speculative draft rounds");
+                    sb.AppendLine("# TYPE glacier_eagle3_rounds_total counter");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_eagle3_rounds_total {engine.SpeculativeEagle3Rounds}"));
                 }
 
                 if (engine.QuestKvStats is { } qStats)

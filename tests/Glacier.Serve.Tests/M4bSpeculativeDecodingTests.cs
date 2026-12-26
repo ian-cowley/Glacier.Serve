@@ -146,8 +146,8 @@ public sealed class M4bSpeculativeDecodingTests
 
             using (cudaRunner)
             {
-                // Pure CUDA must report SupportsHiddenStateCapture == false and never return zeroed hidden states
-                Assert.False(cudaRunner.SupportsHiddenStateCapture);
+                // Pure CUDA supports GPU hidden-state capture (for P-EAGLE/EAGLE-3/MTP) and never returns uninitialized hidden states before capture
+                Assert.True(cudaRunner.SupportsHiddenStateCapture);
                 Assert.True(cudaRunner.GetLastHiddenState().IsEmpty);
                 var hidDst = new float[weights.EmbeddingLength];
                 Assert.False(cudaRunner.TryGetHiddenStateAt(0, hidDst));
