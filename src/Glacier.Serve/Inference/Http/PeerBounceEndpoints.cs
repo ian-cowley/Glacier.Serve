@@ -117,6 +117,8 @@ public static class PeerBounceEndpoints
                 requestedModel,
                 req.Temperature,
                 maxTokens,
+                req.ReasoningEffort,
+                req.ChatTemplateKwargs,
                 ctx.RequestAborted).ConfigureAwait(false);
         }
         catch (HttpRequestException ex)
@@ -240,7 +242,12 @@ public static class PeerBounceEndpoints
                 new ChatChoice
                 {
                     Index = 0,
-                    Message = new ChatMessage { Role = "assistant", Content = result.Content },
+                    Message = new ChatMessage
+                    {
+                        Role = "assistant",
+                        Content = result.Content,
+                        ReasoningContent = result.ReasoningContent
+                    },
                     FinishReason = result.FinishReason
                 }
             ],
@@ -249,7 +256,8 @@ public static class PeerBounceEndpoints
                 PromptTokens = result.PromptTokens,
                 CompletionTokens = result.CompletionTokens,
                 TotalTokens = result.PromptTokens + result.CompletionTokens
-            }
+            },
+            Timings = result.Timings
         };
 
         await ctx.Response.WriteJsonAsync(

@@ -963,4 +963,128 @@ public sealed class SleepMemoryAndPeerBounceTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => _handler(request, cancellationToken);
     }
+
+    [Fact]
+    public async Task MapPeerBounce_ForwardsReasoningEffortTemplateKwargsAndReturnsReasoningContentAndTimings_OnNormalAndBypassRequests()
+    {
+        var capturedRequests = new List<string>();
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/v1/models")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"object\":\"list\",\"data\":[{\"id\":\"mock-primary\"}]}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/v1/chat/completions")
+            {
+                string reqBody = await req.Content!.ReadAsStringAsync(ct);
+                capturedRequests.Add(reqBody);
+
+                var completion = new ChatCompletionResponse
+                {
+                    Id = $"mock-{capturedRequests.Count}",
+                    Created = 1710000000,
+                    Model = "mock-primary",
+                    Choices =
+                    [
+                        new ChatChoice
+                        {
+                            Index = 0,
+                            Message = new ChatMessage
+                            {
+                                Role = "assistant",
+                                Content = "FINAL_ANSWER: 77",
+                                ReasoningContent = "Step 1: concise check."
+                            },
+                            FinishReason = "stop"
+                        }
+                    ],
+                    Usage = new ChatUsage { PromptTokens = 25, CompletionTokens = 10, TotalTokens = 35 },
+                    Timings = new UpstreamTimings
+                    {
+                        PromptN = 25,
+                        PromptMs = 15.1,
+                        PromptPerSecond = 1655.6,
+                        PredictedN = 10,
+                        PredictedMs = 180.0,
+                        PredictedPerSecond = 55.55
+                    }
+                };
+                string json = JsonSerializer.Serialize(completion, ServeJsonContext.Default.ChatCompletionResponse);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var outboundHttp = new HttpClient(handler);
+        var bounceService = new PeerBounceService(
+            outboundHttp,
+            new SandboxedProcessBounceVerifier(harnessExePath: null),
+            primaryEndpoint: "http://mock-primary.local:18080",
+            criticEndpoint: null,
+            compilerBounceEnabled: true,
+            maxRepairs: 1,
+            verifyFirst: true);
+
+        int port = GetAvailablePort();
+        using var app = GlacierServeApp.CreateBuilder().UsePort(port).Build();
+        app.MapPeerBounce(bounceService, mapOpenAiAndHealthRoutes: true, modelAlias: "proxy-passthrough-test");
+        await app.StartAsync();
+
+        using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+        // 1. Normal bounce request (FinalAnswer, max_tokens=512)
+        // 2. Bypass via max_tokens <= 96 (probe_throughput style)
+        // 3. Bypass via long-context > 3200 chars without code-gen markers
+        string longContextPrompt = new string('x', 3400) + "\nWhat is the passcode?";
+        var scenarios = new (string Prompt, int MaxTokens, long ExpectedBypassed)[]
+        {
+            ("Compute 70 + 7. End with FINAL_ANSWER: <integer>.", 512, 0),
+            ("Probe latency.", 32, 1),
+            (longContextPrompt, 256, 2)
+        };
+
+        for (int i = 0; i < scenarios.Length; i++)
+        {
+            var (prompt, maxTokens, expectedBypassed) = scenarios[i];
+            string reqJson = JsonSerializer.Serialize(new BounceChatRequest
+            {
+                Model = "proxy-passthrough-test",
+                Messages = [new ChatMessage { Role = "user", Content = prompt }],
+                MaxTokens = maxTokens,
+                Temperature = 0.0,
+                Stream = false,
+                ReasoningEffort = "low",
+                ChatTemplateKwargs = new ChatTemplateKwargs { EnableThinking = true, ReasoningEffort = "low" }
+            }, ServeJsonContext.Default.BounceChatRequest);
+
+            using var resp = await client.PostAsync("/v1/chat/completions", new StringContent(reqJson, Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+            var respObj = JsonSerializer.Deserialize(await resp.Content.ReadAsStringAsync(), ServeJsonContext.Default.ChatCompletionResponse);
+            Assert.NotNull(respObj);
+            Assert.Equal("Step 1: concise check.", respObj.Choices[0].Message.ReasoningContent);
+            Assert.NotNull(respObj.Timings);
+            Assert.Equal(1655.6, respObj.Timings!.PromptPerSecond);
+            Assert.Equal(55.55, respObj.Timings.PredictedPerSecond);
+
+            using var upstreamDoc = JsonDocument.Parse(capturedRequests[i]);
+            Assert.Equal("low", upstreamDoc.RootElement.GetProperty("reasoning_effort").GetString());
+            var kwargs = upstreamDoc.RootElement.GetProperty("chat_template_kwargs");
+            Assert.True(kwargs.GetProperty("enable_thinking").GetBoolean());
+            Assert.Equal("low", kwargs.GetProperty("reasoning_effort").GetString());
+
+            var status = bounceService.GetStatus();
+            Assert.Equal(expectedBypassed, status.BypassedRequests);
+        }
+
+        app.Stop();
+    }
 }

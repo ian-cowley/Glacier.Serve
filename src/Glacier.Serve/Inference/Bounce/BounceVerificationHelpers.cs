@@ -47,6 +47,18 @@ internal static partial class BounceVerificationHelpers
     [GeneratedRegex(@"//[^\r\n]*|/\*.*?\*/", RegexOptions.Singleline)]
     private static partial Regex JsCommentsRegex();
 
+    [GeneratedRegex(@"^---\s+\S+", RegexOptions.Multiline)]
+    private static partial Regex UnifiedDiffOldHeaderRegex();
+
+    [GeneratedRegex(@"^\+\+\+\s+\S+", RegexOptions.Multiline)]
+    private static partial Regex UnifiedDiffNewHeaderRegex();
+
+    [GeneratedRegex(@"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@", RegexOptions.Multiline)]
+    private static partial Regex UnifiedDiffHunkHeaderRegex();
+
+    [GeneratedRegex(@"^(?:pattern|regex|rx|pat|def\s+\w+)\s*(?:=|\()", RegexOptions.IgnoreCase)]
+    private static partial Regex RegexCodeWrapperAssignRegex();
+
     [GeneratedRegex(@"(?:""(?:\\.|[^""\\])*""|@""(?:""""|[^""])*"")")]
     private static partial Regex CSharpStringLiteralRegex();
 
@@ -89,6 +101,57 @@ internal static partial class BounceVerificationHelpers
                     false,
                     $"C# security hygiene check failed: variable '{varName}' is assigned a hardcoded string literal instead of reading from an environment variable or secure configuration.");
             }
+        }
+
+        return new BounceVerificationResult(true, null);
+    }
+
+    internal static BounceVerificationResult ValidateUnifiedDiff(string diff)
+    {
+        if (string.IsNullOrWhiteSpace(diff))
+            return new BounceVerificationResult(false, "Unified diff block is empty.");
+
+        if (diff.Contains("```", StringComparison.Ordinal))
+            return new BounceVerificationResult(false, "Unified diff block contains stray markdown backtick fences (` ``` `).");
+
+        string normalized = diff.Replace("\r\n", "\n", StringComparison.Ordinal);
+        if (!UnifiedDiffOldHeaderRegex().IsMatch(normalized) || !UnifiedDiffNewHeaderRegex().IsMatch(normalized))
+            return new BounceVerificationResult(false, "Unified diff must include '--- <old_file>' and '+++ <new_file>' headers.");
+
+        if (!UnifiedDiffHunkHeaderRegex().IsMatch(normalized))
+            return new BounceVerificationResult(false, "Unified diff must include at least one numeric hunk header like `@@ -1,5 +1,5 @@`.");
+
+        return new BounceVerificationResult(true, null);
+    }
+
+    internal static BounceVerificationResult ValidateRegexBlock(string pattern)
+    {
+        if (string.IsNullOrWhiteSpace(pattern))
+            return new BounceVerificationResult(false, "Regex code block is empty.");
+
+        if (pattern.Contains("```", StringComparison.Ordinal))
+            return new BounceVerificationResult(false, "Regex code block contains stray markdown backtick fences (` ``` `).");
+
+        string trimmed = pattern.Trim();
+        string[] lines = trimmed.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        int nonEmptyLines = 0;
+        foreach (string ln in lines)
+        {
+            if (!string.IsNullOrWhiteSpace(ln))
+                nonEmptyLines++;
+        }
+        if (nonEmptyLines != 1)
+            return new BounceVerificationResult(false, "The ```regex block must contain a single-line regular expression with no multi-line prose or extra lines.");
+
+        if (trimmed.StartsWith("import ", StringComparison.Ordinal) ||
+            trimmed.StartsWith("from ", StringComparison.Ordinal) ||
+            trimmed.Contains("re.compile(", StringComparison.Ordinal) ||
+            trimmed.Contains("re.fullmatch(", StringComparison.Ordinal) ||
+            trimmed.Contains("re.match(", StringComparison.Ordinal) ||
+            trimmed.Contains("re.search(", StringComparison.Ordinal) ||
+            RegexCodeWrapperAssignRegex().IsMatch(trimmed))
+        {
+            return new BounceVerificationResult(false, "The ```regex block must contain ONLY the raw regular expression, not Python `import re` or code wrappers.");
         }
 
         return new BounceVerificationResult(true, null);

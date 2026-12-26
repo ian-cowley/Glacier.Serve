@@ -666,4 +666,370 @@ public sealed class BounceRuntimeVerifierTests
         Assert.Equal(1, status.VerifierFirstPassOk);
         Assert.Equal(1, status.RepairsSucceeded);
     }
+
+    [Theory]
+    [InlineData(
+        "Of 136 evaluation tasks, 74 require C#, 57 require HLSL, and 14 require both. How many require neither? End with FINAL_ANSWER: <integer>.",
+        BounceTaskKind.FinalAnswer)]
+    [InlineData(
+        "Write clean C# inside ```csharp ... ``` implementing Add(int a, int b), then end with FINAL_ANSWER: done.",
+        BounceTaskKind.CSharp)]
+    [InlineData(
+        "Write a Python function fib(n) inside ```python ... ``` and end with FINAL_ANSWER: ok.",
+        BounceTaskKind.Python)]
+    [InlineData(
+        "Provide a single Python-compatible regular expression inside ```regex ... ``` matching semver tags.",
+        BounceTaskKind.Regex)]
+    [InlineData(
+        "Write a Python function parse_tags(text) using a regular expression to extract hashtags.",
+        BounceTaskKind.Python)]
+    [InlineData(
+        "Write a Python script that reads rows from a sqlite database and computes aggregates.",
+        BounceTaskKind.Python)]
+    [InlineData(
+        "Produce a unified diff fixing the bug in this reference code:\n```python\ndef rate_limit_allow(ts):\n    return True\n```",
+        BounceTaskKind.UnifiedDiff)]
+    [InlineData(
+        "Patch the module using --- a/rate_limiter.py and +++ b/rate_limiter.py:\n```python\ndef allow():\n    return False\n```",
+        BounceTaskKind.UnifiedDiff)]
+    [InlineData(
+        "Unlike python dicts, write a query inside ```sql\nSELECT id, name FROM users;\n```.",
+        BounceTaskKind.General)]
+    [InlineData(
+        "Write a sqlite-compatible SELECT query (not python) returning the top 5 rows.",
+        BounceTaskKind.General)]
+    [InlineData(
+        "Summarize the python module metadata and return only raw valid JSON with no markdown code fences.",
+        BounceTaskKind.General)]
+    public void ClassifyRequest_RespectsSpecificityAndPreventsCrossCategoryRegressions(string prompt, BounceTaskKind expected)
+    {
+        var actual = PeerBounceService.ClassifyRequest([new ChatMessage { Role = "user", Content = prompt }], maxTokens: 1024);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public async Task ExtractCodeBlock_AndNewVerifiers_EnforceStrictTags_UnifiedDiff_Regex_AndGenericStructLayout()
+    {
+        // 1. ExtractCodeBlock must not return mismatched explicit language tags, while untagged blocks still fall back
+        Assert.Null(SandboxedProcessBounceVerifier.ExtractCodeBlock("```regex\n^v\\d+$\n```", "python", "py"));
+        Assert.Null(SandboxedProcessBounceVerifier.ExtractCodeBlock("```csharp\npublic class A {}\n```", "hlsl", "fx"));
+        Assert.Equal("print(42)", SandboxedProcessBounceVerifier.ExtractCodeBlock("```\nprint(42)\n```", "python", "py"));
+        Assert.Equal("x = 1", SandboxedProcessBounceVerifier.ExtractCodeBlock("```regex\n^a$\n```\n```python\nx = 1\n```", "python", "py"));
+
+        // 2. UnifiedDiff validation (helper + verifier)
+        const string validDiff = """
+            --- a/foo.py
+            +++ b/foo.py
+            @@ -1,3 +1,4 @@
+             def f():
+            -    return 1
+            +    return 2
+            """;
+        Assert.True(BounceVerificationHelpers.ValidateUnifiedDiff(validDiff).Success);
+
+        var strayBackticksDiff = BounceVerificationHelpers.ValidateUnifiedDiff("--- a/foo.py\n+++ b/foo.py\n@@ -1,1 +1,1 @@\n```");
+        Assert.False(strayBackticksDiff.Success);
+        Assert.Contains("backtick", strayBackticksDiff.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
+
+        var badHunkDiff = BounceVerificationHelpers.ValidateUnifiedDiff("--- a/foo.py\n+++ b/foo.py\n@@ def foo @@\n-a\n+b");
+        Assert.False(badHunkDiff.Success);
+        Assert.Contains("numeric hunk header", badHunkDiff.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
+
+        var verifier = new SandboxedProcessBounceVerifier(harnessExePath: null);
+        Assert.True((await verifier.VerifyAsync(BounceTaskKind.UnifiedDiff, "diff", $"```diff\n{validDiff}\n```", CancellationToken.None)).Success);
+        Assert.False((await verifier.VerifyAsync(BounceTaskKind.UnifiedDiff, "diff", $"```diff\n--- a/foo.py\n+++ b/foo.py\n@@ def foo @@\n-a\n+b\n```", CancellationToken.None)).Success);
+
+        // 3. Regex validation (helper + verifier)
+        Assert.True(BounceVerificationHelpers.ValidateRegexBlock(@"^(?P<name>[a-z_][a-z0-9_]*)-(?P<ver>\d+)$").Success);
+        Assert.False(BounceVerificationHelpers.ValidateRegexBlock("import re\n^(?P<name>[a-z]+)$").Success);
+        Assert.False(BounceVerificationHelpers.ValidateRegexBlock("re.compile(r'^[a-z]+$')").Success);
+        Assert.False(BounceVerificationHelpers.ValidateRegexBlock("line1\nline2").Success);
+        Assert.False(BounceVerificationHelpers.ValidateRegexBlock("^[a-z]+$```").Success);
+
+        Assert.True((await verifier.VerifyAsync(BounceTaskKind.Regex, "regex", "```regex\n^(?P<id>[0-9]+)$\n```", CancellationToken.None)).Success);
+        Assert.False((await verifier.VerifyAsync(BounceTaskKind.Regex, "regex", "```python\nimport re\np = re.compile(r'^a$')\n```", CancellationToken.None)).Success);
+
+        // 4. Real EvaluationHarness --verify-csharp rejects [StructLayout(LayoutKind.Explicit)] nested in a generic class
+        string? realHarness = SandboxedProcessBounceVerifier.ResolveDefaultHarnessPath();
+        if (realHarness != null)
+        {
+            var realVerifier = new SandboxedProcessBounceVerifier(realHarness);
+            const string genericExplicitLayout = """
+                ```csharp
+                using System.Runtime.InteropServices;
+                public sealed class SpscRingBuffer<T>
+                {
+                    [StructLayout(LayoutKind.Explicit, Size = 64)]
+                    private struct ProducerState
+                    {
+                        [FieldOffset(0)] public long Head;
+                    }
+                    private ProducerState _state;
+                    public long GetHead() => _state.Head;
+                }
+                ```
+                """;
+            var badLayoutRes = await realVerifier.VerifyAsync(BounceTaskKind.CSharp, "Write SpscRingBuffer<T>", genericExplicitLayout, CancellationToken.None);
+            Assert.False(badLayoutRes.Success);
+            Assert.Contains("TYPE_LOAD_ERROR", badLayoutRes.ErrorMessage ?? string.Empty, StringComparison.Ordinal);
+
+            const string nonGenericExplicitLayout = """
+                ```csharp
+                using System.Runtime.InteropServices;
+                [StructLayout(LayoutKind.Explicit, Size = 64)]
+                public struct PaddedCursor
+                {
+                    [FieldOffset(0)] public long Value;
+                }
+                public sealed class SpscRingBuffer<T>
+                {
+                    private PaddedCursor _cursor;
+                    public long GetValue() => _cursor.Value;
+                }
+                ```
+                """;
+            var goodLayoutRes = await realVerifier.VerifyAsync(BounceTaskKind.CSharp, "Write SpscRingBuffer<T>", nonGenericExplicitLayout, CancellationToken.None);
+            Assert.True(goodLayoutRes.Success, goodLayoutRes.ErrorMessage);
+        }
+    }
+
+    [Fact]
+    public async Task PeerBounceService_BackwardCompatSignatures_AndToolCallReasoningPromotionAndRepair()
+    {
+        // 1. Backward compatibility of 8-argument BounceCompletionResult constructor
+        var legacyResult = new BounceCompletionResult("ok", "stop", "m", 10, 5, 0, false, false);
+        Assert.Null(legacyResult.Timings);
+        Assert.Null(legacyResult.ReasoningContent);
+
+        int primaryCalls = 0;
+        var primaryRequestBodies = new List<string>();
+        var handler = new StubHttpHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/v1/models")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"object\":\"list\",\"data\":[{\"id\":\"mock-primary\"}]}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            string body = await req.Content!.ReadAsStringAsync(ct);
+            primaryRequestBodies.Add(body);
+            int call = Interlocked.Increment(ref primaryCalls);
+
+            // Call 1: empty content, valid <tool_call> inside reasoning_content -> promoted cleanly with 0 repairs
+            // Call 2: empty content, plain thought text only in reasoning_content -> triggers repair
+            // Call 3: repair turn succeeds with visible <tool_call> in content
+            ChatMessage msg = call switch
+            {
+                1 => new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = "",
+                    ReasoningContent = "Thinking... <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.cs\"}}</tool_call>"
+                },
+                2 => new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = "",
+                    ReasoningContent = "I should inspect a.cs first before deciding what to patch."
+                },
+                _ => new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.cs\"}}</tool_call>"
+                }
+            };
+
+            var resp = new ChatCompletionResponse
+            {
+                Id = $"p-{call}",
+                Created = 1,
+                Model = "mock-primary",
+                Choices = [new ChatChoice { Index = 0, Message = msg, FinishReason = "stop" }],
+                Usage = new ChatUsage { PromptTokens = 15, CompletionTokens = 12, TotalTokens = 27 }
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(resp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        var verifier = new SandboxedProcessBounceVerifier(harnessExePath: null);
+        var bounce = new PeerBounceService(
+            http,
+            verifier,
+            primaryEndpoint: "http://mock-primary.local:18080",
+            criticEndpoint: null,
+            compilerBounceEnabled: true,
+            maxRepairs: 2);
+
+        var toolPrompt = new[]
+        {
+            new ChatMessage { Role = "user", Content = "Call read_file using <tool_call>{\"name\": ..., \"arguments\": ...}</tool_call>." }
+        };
+
+        // 2. Legacy 5-arg CompleteAsync + reasoning_content <tool_call> promotion (0 repairs)
+        var promoted = await bounce.CompleteAsync(toolPrompt, requestedModel: null, temperature: 0.0, maxTokens: 512, CancellationToken.None);
+        Assert.Equal(0, promoted.RepairsUsed);
+        Assert.Equal("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.cs\"}}</tool_call>", promoted.Content);
+        Assert.NotNull(promoted.ReasoningContent);
+        Assert.Equal(1, primaryCalls);
+
+        // 3. Empty content + thought-only reasoning_content triggers repair with non-empty assistant placeholder + [PROTOCOL HINT]
+        var repaired = await bounce.CompleteAsync(toolPrompt, requestedModel: null, temperature: 0.0, maxTokens: 512, CancellationToken.None);
+        Assert.Equal(1, repaired.RepairsUsed);
+        Assert.Equal(3, primaryCalls);
+        Assert.Equal("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.cs\"}}</tool_call>", repaired.Content);
+
+        using var repairDoc = JsonDocument.Parse(primaryRequestBodies[2]);
+        var messages = repairDoc.RootElement.GetProperty("messages");
+        string? assistantTurn = null;
+        string? userRepairPrompt = null;
+        foreach (var m in messages.EnumerateArray())
+        {
+            string? role = m.GetProperty("role").GetString();
+            if (role == "assistant") assistantTurn = m.GetProperty("content").GetString();
+            if (role == "user") userRepairPrompt = m.GetProperty("content").GetString();
+        }
+        Assert.NotNull(assistantTurn);
+        Assert.False(string.IsNullOrWhiteSpace(assistantTurn));
+        Assert.Contains("[No visible content emitted", assistantTurn, StringComparison.Ordinal);
+        Assert.Contains("inspect a.cs first", assistantTurn, StringComparison.Ordinal);
+        Assert.NotNull(userRepairPrompt);
+        Assert.Contains("[PROTOCOL HINT]", userRepairPrompt, StringComparison.Ordinal);
+        Assert.Contains("visible `content`", userRepairPrompt, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PeerBounceService_RepairHints_DisableThinkingOnEmptyToolCall_XmlAttrToolCall_AndCs1615Simd()
+    {
+        int primaryCall = 0;
+        var primaryBodies = new List<string>();
+        var handler = new StubHttpHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/v1/models")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"object\":\"list\",\"data\":[{\"id\":\"mock-primary\"}]}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            string body = await req.Content!.ReadAsStringAsync(ct);
+            primaryBodies.Add(body);
+            int call = Interlocked.Increment(ref primaryCall);
+
+            ChatMessage msg = call switch
+            {
+                // Scenario 1 (calls 1->2): empty content ToolCall -> repair disables thinking & omits reasoning_effort
+                1 => new ChatMessage { Role = "assistant", Content = "", ReasoningContent = "Need to inspect file." },
+                2 => new ChatMessage { Role = "assistant", Content = "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.cs\"}}</tool_call>" },
+                // Scenario 2 (calls 3->4): XML attribute-style <tool_call name=...> -> protocol hint emitted
+                3 => new ChatMessage { Role = "assistant", Content = "<tool_call name=\"read_file\" path=\"a.cs\" />" },
+                4 => new ChatMessage { Role = "assistant", Content = "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.cs\"}}</tool_call>" },
+                // Scenario 3 (calls 5->6): C# CS1615 compiler error -> SIMD Avx.LoadVector256 / LoadUnsafe hint emitted
+                5 => new ChatMessage { Role = "assistant", Content = "```csharp\npublic static class S { public static float Dot(System.ReadOnlySpan<float> a) { return a.Length; } }\n```" },
+                _ => new ChatMessage { Role = "assistant", Content = "```csharp\npublic static class S { public static float Dot(System.ReadOnlySpan<float> a) { return a[0]; } }\n```" }
+            };
+
+            var resp = new ChatCompletionResponse
+            {
+                Id = $"p-{call}",
+                Created = 1,
+                Model = "mock-primary",
+                Choices = [new ChatChoice { Index = 0, Message = msg, FinishReason = "stop" }],
+                Usage = new ChatUsage { PromptTokens = 10, CompletionTokens = 10, TotalTokens = 20 }
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(resp, ServeJsonContext.Default.ChatCompletionResponse), Encoding.UTF8, "application/json")
+            };
+        });
+
+        int sandboxCall = 0;
+        var stubSandbox = new CapturingSandboxExecutor(_ =>
+        {
+            int c = Interlocked.Increment(ref sandboxCall);
+            return c == 1
+                ? new SandboxExecutionResult
+                {
+                    ExitCode = 1,
+                    StandardOutput = "{\"success\":false,\"diagnostic_id\":\"CS1615\",\"error\":\"CS1615: Argument 1 may not be passed with the 'ref' keyword\"}",
+                    StandardError = "",
+                    StartupLatency = TimeSpan.FromMilliseconds(1),
+                    TotalDuration = TimeSpan.FromMilliseconds(2),
+                    IsolationMechanism = "Stub"
+                }
+                : new SandboxExecutionResult
+                {
+                    ExitCode = 0,
+                    StandardOutput = "{\"success\":true}",
+                    StandardError = "",
+                    StartupLatency = TimeSpan.FromMilliseconds(1),
+                    TotalDuration = TimeSpan.FromMilliseconds(2),
+                    IsolationMechanism = "Stub"
+                };
+        });
+
+        string fakeHarness = Path.Combine(Path.GetTempPath(), $"fake_harness_{Guid.NewGuid():N}.exe");
+        await File.WriteAllTextAsync(fakeHarness, "");
+        try
+        {
+            using var http = new HttpClient(handler);
+            var verifier = new SandboxedProcessBounceVerifier(fakeHarness, stubSandbox);
+            var bounce = new PeerBounceService(
+                http,
+                verifier,
+                primaryEndpoint: "http://mock-primary.local:18080",
+                criticEndpoint: null,
+                compilerBounceEnabled: true,
+                maxRepairs: 2);
+
+            var toolPrompt = new[] { new ChatMessage { Role = "user", Content = "Call read_file using <tool_call>{\"name\": ..., \"arguments\": ...}</tool_call>." } };
+            var initialKwargs = new ChatTemplateKwargs { EnableThinking = true, ReasoningEffort = "low" };
+
+            // 1. Empty-content ToolCall repair forces disableThinking: true and omits reasoning_effort
+            var r1 = await bounce.CompleteAsync(toolPrompt, null, 0.0, 512, "low", initialKwargs, CancellationToken.None);
+            Assert.Equal(1, r1.RepairsUsed);
+            using (var initialDoc = JsonDocument.Parse(primaryBodies[0]))
+            {
+                Assert.Equal("low", initialDoc.RootElement.GetProperty("reasoning_effort").GetString());
+                Assert.True(initialDoc.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            }
+            using (var repairDoc1 = JsonDocument.Parse(primaryBodies[1]))
+            {
+                Assert.False(repairDoc1.RootElement.TryGetProperty("reasoning_effort", out _));
+                Assert.False(repairDoc1.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            }
+
+            // 2. Attribute-style <tool_call name=...> emits JSON protocol hint and keeps reasoning_effort
+            var r2 = await bounce.CompleteAsync(toolPrompt, null, 0.0, 512, "low", initialKwargs, CancellationToken.None);
+            Assert.Equal(1, r2.RepairsUsed);
+            using (var repairDoc2 = JsonDocument.Parse(primaryBodies[3]))
+            {
+                Assert.Equal("low", repairDoc2.RootElement.GetProperty("reasoning_effort").GetString());
+                string userMsg2 = repairDoc2.RootElement.GetProperty("messages")[2].GetProperty("content").GetString()!;
+                Assert.Contains("[PROTOCOL HINT]", userMsg2, StringComparison.Ordinal);
+                Assert.Contains("XML attributes inside <tool_call", userMsg2, StringComparison.Ordinal);
+            }
+
+            // 3. C# CS1615 emits Avx.LoadVector256(float*) vs Vector256.LoadUnsafe(ref ...) guidance
+            var csPrompt = new[] { new ChatMessage { Role = "user", Content = "Write C# SIMD dot product using ReadOnlySpan<float>." } };
+            var r3 = await bounce.CompleteAsync(csPrompt, null, 0.0, 512, "low", initialKwargs, CancellationToken.None);
+            Assert.Equal(1, r3.RepairsUsed);
+            using (var repairDoc3 = JsonDocument.Parse(primaryBodies[5]))
+            {
+                string userMsg3 = repairDoc3.RootElement.GetProperty("messages")[2].GetProperty("content").GetString()!;
+                Assert.Contains("[COMPILER HINT]", userMsg3, StringComparison.Ordinal);
+                Assert.Contains("Avx.LoadVector256(float*)", userMsg3, StringComparison.Ordinal);
+                Assert.Contains("Vector256.LoadUnsafe(ref", userMsg3, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            if (File.Exists(fakeHarness)) File.Delete(fakeHarness);
+        }
+    }
 }

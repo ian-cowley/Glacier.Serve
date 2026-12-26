@@ -23,6 +23,8 @@ public enum BounceTaskKind
     Hlsl,
     HtmlJs,
     Python,
+    UnifiedDiff,
+    Regex,
     ToolCall,
     FinalAnswer,
     General
@@ -43,7 +45,28 @@ public sealed record BounceCompletionResult(
     int CompletionTokens,
     int RepairsUsed,
     bool CriticAssisted,
-    bool Bypassed);
+    bool Bypassed)
+{
+    public BounceCompletionResult(
+        string content,
+        string finishReason,
+        string modelId,
+        int promptTokens,
+        int completionTokens,
+        int repairsUsed,
+        bool criticAssisted,
+        bool bypassed,
+        UpstreamTimings? timings,
+        string? reasoningContent = null)
+        : this(content, finishReason, modelId, promptTokens, completionTokens, repairsUsed, criticAssisted, bypassed)
+    {
+        Timings = timings;
+        ReasoningContent = reasoningContent;
+    }
+
+    public UpstreamTimings? Timings { get; init; }
+    public string? ReasoningContent { get; init; }
+}
 
 /// <summary>
 /// OS-isolated compiler/syntax bounce verifier backed by <see cref="ISandboxExecutor"/>
@@ -239,6 +262,32 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
             case BounceTaskKind.Python:
                 return await VerifyPythonAsync(promptText, completionText, ct).ConfigureAwait(false);
 
+            case BounceTaskKind.UnifiedDiff:
+            {
+                string? diff = ExtractCodeBlock(completionText, "diff", "patch");
+                if (string.IsNullOrWhiteSpace(diff))
+                {
+                    if (completionText.Contains("--- ", StringComparison.Ordinal) &&
+                        completionText.Contains("+++ ", StringComparison.Ordinal))
+                    {
+                        diff = completionText.Trim();
+                    }
+                    else
+                    {
+                        return new BounceVerificationResult(false, "Missing ```diff unified diff block.");
+                    }
+                }
+                return BounceVerificationHelpers.ValidateUnifiedDiff(diff);
+            }
+
+            case BounceTaskKind.Regex:
+            {
+                string? pattern = ExtractCodeBlock(completionText, "regex", "regexp");
+                if (string.IsNullOrWhiteSpace(pattern))
+                    return new BounceVerificationResult(false, "Missing ```regex code block containing only the raw regular expression.");
+                return BounceVerificationHelpers.ValidateRegexBlock(pattern);
+            }
+
             default:
                 return new BounceVerificationResult(true, null);
         }
@@ -249,6 +298,9 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
         var matches = FencedCodeBlockRegex().Matches(text);
         if (matches.Count == 0)
             return null;
+
+        if (langs == null || langs.Length == 0)
+            return matches[^1].Groups[2].Value.Trim();
 
         foreach (string lang in langs)
         {
@@ -264,7 +316,34 @@ public sealed partial class SandboxedProcessBounceVerifier : IBounceVerifier
             }
         }
 
-        return matches[^1].Groups[2].Value.Trim();
+        // Fall back ONLY to untagged fenced blocks (empty info string), never unrelated explicit language tags
+        for (int i = matches.Count - 1; i >= 0; i--)
+        {
+            string info = matches[i].Groups[1].Value.Trim();
+            if (info.Length == 0)
+                return matches[i].Groups[2].Value.Trim();
+        }
+
+        return null;
+    }
+
+    internal static bool TryExtractValidToolCall(string text, out string toolCallMarkup)
+    {
+        toolCallMarkup = string.Empty;
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        var matches = ToolCallRegex().Matches(text);
+        for (int i = matches.Count - 1; i >= 0; i--)
+        {
+            string candidate = matches[i].Value.Trim();
+            if (VerifyToolCall(candidate).Success)
+            {
+                toolCallMarkup = candidate;
+                return true;
+            }
+        }
+        return false;
     }
 
     private static string DetectHlslEntry(string code)
@@ -1165,7 +1244,7 @@ public sealed partial class PeerBounceService
         string lower = userText.ToLowerInvariant();
         string fullLower = fullSb.ToString().ToLowerInvariant();
 
-        // Bypass direct retrieval / sleep-memory / NIAH haystack prompts (zero latency overhead)
+        // 1. Bypass direct retrieval / sleep-memory / NIAH haystack prompts / short probes (zero latency overhead)
         if (fullLower.Contains("consolidated episodic memory", StringComparison.Ordinal) ||
             fullLower.Contains("sleep memory", StringComparison.Ordinal) ||
             fullLower.Contains("recall the exact", StringComparison.Ordinal) ||
@@ -1177,14 +1256,46 @@ public sealed partial class PeerBounceService
              !lower.Contains("html", StringComparison.Ordinal) &&
              !lower.Contains("css", StringComparison.Ordinal) &&
              !lower.Contains("javascript", StringComparison.Ordinal) &&
-             !PythonBpyWordRegex().IsMatch(lower)))
+             !PythonBpyWordRegex().IsMatch(lower)) ||
+            maxTokens <= 96)
         {
             return BounceTaskKind.Bypass;
         }
 
+        // 2. <tool_call> prompts
         if (userText.Contains("<tool_call>", StringComparison.OrdinalIgnoreCase) || lower.Contains("tool_call", StringComparison.Ordinal))
             return BounceTaskKind.ToolCall;
 
+        // 3. Explicit FINAL_ANSWER: prompts BEFORE code keywords (unless prompt asks to write/implement code or a shader)
+        if (userText.Contains("FINAL_ANSWER:", StringComparison.Ordinal) && !RequestsCodeImplementation(lower))
+            return BounceTaskKind.FinalAnswer;
+
+        // 4. Explicit unified diff prompts BEFORE Python (may embed reference Python code)
+        if (lower.Contains("unified diff", StringComparison.Ordinal) ||
+            lower.Contains("```diff", StringComparison.Ordinal) ||
+            (userText.Contains("--- a/", StringComparison.Ordinal) && userText.Contains("+++ b/", StringComparison.Ordinal)))
+        {
+            return BounceTaskKind.UnifiedDiff;
+        }
+
+        // 5. Explicit regex prompts BEFORE Python (never match bare "regular expression" before "python")
+        if (lower.Contains("```regex", StringComparison.Ordinal) ||
+            lower.Contains("inside ```regex", StringComparison.Ordinal))
+        {
+            return BounceTaskKind.Regex;
+        }
+
+        // 6. Explicit SQL / raw-JSON output prompts BEFORE Python (never match bare "sqlite" before "python")
+        if (lower.Contains("```sql", StringComparison.Ordinal) ||
+            lower.Contains("sqlite-compatible select", StringComparison.Ordinal) ||
+            lower.Contains("sqlite-compatible `select`", StringComparison.Ordinal) ||
+            (lower.Contains("return only raw valid json", StringComparison.Ordinal) &&
+             lower.Contains("no markdown code fences", StringComparison.Ordinal)))
+        {
+            return BounceTaskKind.General;
+        }
+
+        // 7. Standard code & web categories
         if (lower.Contains("hlsl", StringComparison.Ordinal) || lower.Contains("cs_6_6", StringComparison.Ordinal) || lower.Contains("groupshared", StringComparison.Ordinal) || lower.Contains("numthreads", StringComparison.Ordinal) || lower.Contains("compute shader", StringComparison.Ordinal))
             return BounceTaskKind.Hlsl;
 
@@ -1211,20 +1322,47 @@ public sealed partial class PeerBounceService
             return BounceTaskKind.Python;
         }
 
-        if (userText.Contains("FINAL_ANSWER:", StringComparison.Ordinal))
-            return BounceTaskKind.FinalAnswer;
-
-        if (maxTokens <= 96)
-            return BounceTaskKind.Bypass;
-
         return BounceTaskKind.General;
     }
+
+    private static bool RequestsCodeImplementation(string lower)
+    {
+        return lower.Contains("```csharp", StringComparison.Ordinal) ||
+               lower.Contains("```cs", StringComparison.Ordinal) ||
+               lower.Contains("```hlsl", StringComparison.Ordinal) ||
+               lower.Contains("```fx", StringComparison.Ordinal) ||
+               lower.Contains("```python", StringComparison.Ordinal) ||
+               lower.Contains("```py", StringComparison.Ordinal) ||
+               lower.Contains("```html", StringComparison.Ordinal) ||
+               lower.Contains("```diff", StringComparison.Ordinal) ||
+               lower.Contains("```sql", StringComparison.Ordinal) ||
+               lower.Contains("```regex", StringComparison.Ordinal) ||
+               lower.Contains("write clean c#", StringComparison.Ordinal) ||
+               lower.Contains("write unsafe c#", StringComparison.Ordinal) ||
+               lower.Contains("write c#", StringComparison.Ordinal) ||
+               lower.Contains("write a c#", StringComparison.Ordinal) ||
+               lower.Contains("single-file html", StringComparison.Ordinal) ||
+               lower.Contains("compute shader", StringComparison.Ordinal) ||
+               lower.Contains("write a python", StringComparison.Ordinal) ||
+               lower.Contains("write python", StringComparison.Ordinal) ||
+               lower.Contains("implement the following in", StringComparison.Ordinal);
+    }
+
+    public Task<BounceCompletionResult> CompleteAsync(
+        IReadOnlyList<ChatMessage> messages,
+        string? requestedModel,
+        double temperature,
+        int maxTokens,
+        CancellationToken ct)
+        => CompleteAsync(messages, requestedModel, temperature, maxTokens, reasoningEffort: null, chatTemplateKwargs: null, ct);
 
     public async Task<BounceCompletionResult> CompleteAsync(
         IReadOnlyList<ChatMessage> messages,
         string? requestedModel,
         double temperature,
         int maxTokens,
+        string? reasoningEffort,
+        ChatTemplateKwargs? chatTemplateKwargs,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(messages);
@@ -1232,14 +1370,35 @@ public sealed partial class PeerBounceService
         ChatMessage[] messageArray = messages as ChatMessage[] ?? new List<ChatMessage>(messages).ToArray();
 
         Interlocked.Increment(ref _totalRequests);
+        int effectiveMaxTokens = maxTokens > 0 ? maxTokens : 1024;
+        var kind = ClassifyRequest(messageArray, effectiveMaxTokens);
         string primaryModel = await ResolveModelIdAsync(_primaryEndpoint, isCritic: false, requestedModel, ct).ConfigureAwait(false);
-        var kind = ClassifyRequest(messageArray, maxTokens);
 
         if (kind == BounceTaskKind.Bypass)
         {
             Interlocked.Increment(ref _bypassedRequests);
-            var direct = await CallEndpointAsync(_primaryEndpoint, primaryModel, messageArray, temperature, maxTokens, disableThinking: false, timeout: null, ct).ConfigureAwait(false);
-            return new BounceCompletionResult(direct.Content, direct.FinishReason, primaryModel, direct.PromptTokens, direct.CompletionTokens, 0, false, true);
+            var direct = await CallEndpointAsync(
+                _primaryEndpoint,
+                primaryModel,
+                messageArray,
+                temperature,
+                effectiveMaxTokens,
+                disableThinking: false,
+                reasoningEffort,
+                chatTemplateKwargs,
+                timeout: null,
+                ct).ConfigureAwait(false);
+            return new BounceCompletionResult(
+                direct.Content,
+                direct.FinishReason,
+                primaryModel,
+                direct.PromptTokens,
+                direct.CompletionTokens,
+                0,
+                false,
+                true,
+                direct.Timings,
+                direct.ReasoningContent);
         }
 
         string userPrompt = "";
@@ -1266,15 +1425,45 @@ public sealed partial class PeerBounceService
         }
 
         var workingMessages = BuildPrimaryMessages(messageArray, peerBrief);
-        var primaryResp = await CallEndpointAsync(_primaryEndpoint, primaryModel, workingMessages, temperature, maxTokens, disableThinking: false, timeout: null, ct).ConfigureAwait(false);
+        var primaryResp = await CallEndpointAsync(
+            _primaryEndpoint,
+            primaryModel,
+            workingMessages,
+            temperature,
+            effectiveMaxTokens,
+            disableThinking: false,
+            reasoningEffort,
+            chatTemplateKwargs,
+            timeout: null,
+            ct).ConfigureAwait(false);
         int totalPromptTokens = primaryResp.PromptTokens;
         int totalCompletionTokens = primaryResp.CompletionTokens;
         string currentText = primaryResp.Content;
+        string? currentReasoning = primaryResp.ReasoningContent;
         string currentFinish = primaryResp.FinishReason;
+        UpstreamTimings? latestTimings = primaryResp.Timings;
+
+        if (kind == BounceTaskKind.ToolCall &&
+            !currentText.Contains("<tool_call>", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(currentReasoning) &&
+            SandboxedProcessBounceVerifier.TryExtractValidToolCall(currentReasoning, out string promotedToolCall))
+        {
+            currentText = promotedToolCall;
+        }
 
         if (!_compilerBounceEnabled || _maxRepairs == 0 || kind == BounceTaskKind.General)
         {
-            return new BounceCompletionResult(currentText, currentFinish, primaryModel, totalPromptTokens, totalCompletionTokens, 0, criticAssisted, false);
+            return new BounceCompletionResult(
+                currentText,
+                currentFinish,
+                primaryModel,
+                totalPromptTokens,
+                totalCompletionTokens,
+                0,
+                criticAssisted,
+                false,
+                latestTimings,
+                currentReasoning);
         }
 
         // Stage 2: Local Generic Verifier + Up to _maxRepairs Auto-Repair Turns
@@ -1303,10 +1492,13 @@ public sealed partial class PeerBounceService
             string? criticHint = null;
             if (_criticEndpoint != null)
             {
+                string failingForCritic = string.IsNullOrWhiteSpace(currentText) && !string.IsNullOrWhiteSpace(currentReasoning)
+                    ? $"[No visible content; reasoning_content excerpt]\n{currentReasoning}"
+                    : currentText;
                 criticHint = await TryFetchCriticRepairHintAsync(
                     kind,
                     userPrompt,
-                    currentText,
+                    failingForCritic,
                     verify.ErrorMessage ?? "Verification failed",
                     ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(criticHint) && !criticAssisted)
@@ -1318,24 +1510,77 @@ public sealed partial class PeerBounceService
 
             var repairPrompt = new StringBuilder();
             repairPrompt.AppendLine($"[LOCAL VERIFIER ERROR] {verify.ErrorMessage}");
+            if (string.IsNullOrWhiteSpace(currentText))
+            {
+                if (kind == BounceTaskKind.ToolCall)
+                {
+                    repairPrompt.AppendLine("[PROTOCOL HINT] Your previous visible response `content` was empty (internal reasoning alone does not execute). Emit ONLY the required `<tool_call>{\"name\": ..., \"arguments\": ...}</tool_call>` directly in visible `content`.");
+                }
+                else
+                {
+                    repairPrompt.AppendLine("[PROTOCOL HINT] Your previous visible response `content` was empty (internal reasoning alone does not execute). Emit the complete required answer directly in visible `content`.");
+                }
+            }
+            AppendGenericRepairHint(repairPrompt, kind, verify.ErrorMessage, currentText, currentReasoning);
             if (!string.IsNullOrWhiteSpace(criticHint))
                 repairPrompt.AppendLine($"[ARCHITECT HINT] {criticHint}");
             repairPrompt.AppendLine("Fix ONLY this error and return the complete, corrected, concise final response in the exact required format.");
 
+            string assistantTurnContent;
+            if (string.IsNullOrWhiteSpace(currentText))
+            {
+                if (!string.IsNullOrWhiteSpace(currentReasoning))
+                {
+                    string excerpt = currentReasoning.Length > 600 ? currentReasoning[..600] + "..." : currentReasoning;
+                    assistantTurnContent = $"[No visible content emitted; internal reasoning excerpt: {excerpt}]";
+                }
+                else
+                {
+                    assistantTurnContent = "[No visible content emitted]";
+                }
+            }
+            else
+            {
+                assistantTurnContent = currentText.Length > assistantContextCap ? currentText[..assistantContextCap] : currentText;
+            }
+
             var repairMessages = new List<ChatMessage>(workingMessages)
             {
-                new() { Role = "assistant", Content = currentText.Length > assistantContextCap ? currentText[..assistantContextCap] : currentText },
+                new() { Role = "assistant", Content = assistantTurnContent },
                 new() { Role = "user", Content = repairPrompt.ToString() }
             };
 
+            bool forceDisableThinkingOnRepair = kind == BounceTaskKind.ToolCall && string.IsNullOrWhiteSpace(currentText);
             try
             {
-                var repaired = await CallEndpointAsync(_primaryEndpoint, primaryModel, repairMessages.ToArray(), 0.0, maxTokens, disableThinking: false, timeout: null, ct).ConfigureAwait(false);
+                var repaired = await CallEndpointAsync(
+                    _primaryEndpoint,
+                    primaryModel,
+                    repairMessages.ToArray(),
+                    0.0,
+                    effectiveMaxTokens,
+                    disableThinking: forceDisableThinkingOnRepair,
+                    forceDisableThinkingOnRepair ? null : reasoningEffort,
+                    chatTemplateKwargs,
+                    timeout: null,
+                    ct).ConfigureAwait(false);
                 totalPromptTokens += repaired.PromptTokens;
                 totalCompletionTokens += repaired.CompletionTokens;
-                if (!string.IsNullOrWhiteSpace(repaired.Content))
+                latestTimings = repaired.Timings ?? latestTimings;
+                currentReasoning = repaired.ReasoningContent;
+
+                string repairedText = repaired.Content;
+                if (kind == BounceTaskKind.ToolCall &&
+                    !repairedText.Contains("<tool_call>", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(repaired.ReasoningContent) &&
+                    SandboxedProcessBounceVerifier.TryExtractValidToolCall(repaired.ReasoningContent, out string repairedPromoted))
                 {
-                    currentText = repaired.Content;
+                    repairedText = repairedPromoted;
+                }
+
+                if (!string.IsNullOrWhiteSpace(repairedText))
+                {
+                    currentText = repairedText;
                     currentFinish = repaired.FinishReason;
                 }
             }
@@ -1350,7 +1595,66 @@ public sealed partial class PeerBounceService
             }
         }
 
-        return new BounceCompletionResult(currentText, currentFinish, primaryModel, totalPromptTokens, totalCompletionTokens, repairsUsed, criticAssisted, false);
+        return new BounceCompletionResult(
+            currentText,
+            currentFinish,
+            primaryModel,
+            totalPromptTokens,
+            totalCompletionTokens,
+            repairsUsed,
+            criticAssisted,
+            false,
+            latestTimings,
+            currentReasoning);
+    }
+
+    private static void AppendGenericRepairHint(
+        StringBuilder repairPrompt,
+        BounceTaskKind kind,
+        string? errorMessage,
+        string currentText,
+        string? currentReasoning)
+    {
+        string err = errorMessage ?? string.Empty;
+
+        if (kind == BounceTaskKind.CSharp)
+        {
+            if (err.Contains("CS8329", StringComparison.Ordinal) ||
+                err.Contains("CS1615", StringComparison.Ordinal) ||
+                (err.Contains("CS1503", StringComparison.Ordinal) && err.Contains("ReadOnlySpan", StringComparison.Ordinal)))
+            {
+                repairPrompt.AppendLine("[COMPILER HINT] ReadOnlySpan<T> elements are readonly: Avx.LoadVector256(float*) takes a raw pointer (no ref) inside fixed (float* p = span), whereas Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(span), (nuint)i) takes ref T (not a pointer), or use Vector256.Create(span.Slice(i, 8)); keep ReadOnlySpan<T> (not Span<T>) when casting from ReadOnlySpan.");
+            }
+            else if (err.Contains("CS0117", StringComparison.Ordinal) && err.Contains("Half", StringComparison.Ordinal))
+            {
+                repairPrompt.AppendLine("[COMPILER HINT] System.Half uses standard casts ((float)h, (Half)f), BitConverter.UInt16BitsToHalf(ushort), or *(Half*)ptr — Half has no Read/ToSingle method.");
+            }
+            else if (err.Contains("TYPE_LOAD_ERROR", StringComparison.Ordinal))
+            {
+                repairPrompt.AppendLine("[COMPILER HINT] The CLR forbids [StructLayout(LayoutKind.Explicit)] on generic types or structs nested inside generic classes; pad cache lines with explicit long fields or move non-generic structs outside the generic class.");
+            }
+        }
+        else if (kind == BounceTaskKind.ToolCall)
+        {
+            if (currentText.Contains("<function=", StringComparison.OrdinalIgnoreCase) ||
+                (currentReasoning?.Contains("<function=", StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                repairPrompt.AppendLine("[PROTOCOL HINT] Do NOT use XML <function=...> or <parameter=...> tags; emit strictly valid JSON inside <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>.");
+            }
+            else if (currentText.Contains("<tool_call", StringComparison.OrdinalIgnoreCase) &&
+                     currentText.Contains("name=", StringComparison.OrdinalIgnoreCase))
+            {
+                repairPrompt.AppendLine("[PROTOCOL HINT] Do NOT use XML attributes inside <tool_call ...>; emit strictly valid JSON inside <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> rather than XML attributes.");
+            }
+        }
+        else if (kind == BounceTaskKind.Hlsl)
+        {
+            if (currentText.Contains("Shader \"", StringComparison.Ordinal) ||
+                err.Contains("Shader", StringComparison.OrdinalIgnoreCase))
+            {
+                repairPrompt.AppendLine("[COMPILER HINT] Write raw Direct3D 12 compute HLSL (cbuffer, StructuredBuffer/RWStructuredBuffer, [numthreads(...)], void CSMain(...)), NOT Unity ShaderLab (Shader \"...\" { Properties { ... } }).");
+            }
+        }
     }
 
     private static bool ShouldConsultCritic(BounceTaskKind kind, string userPrompt)
@@ -1381,7 +1685,7 @@ public sealed partial class PeerBounceService
                 new() { Role = "user", Content = userPrompt.Length > 2500 ? userPrompt[..2500] : userPrompt }
             };
 
-            var resp = await CallEndpointAsync(_criticEndpoint!, criticModel, msgs, 0.0, 180, disableThinking: true, timeout: _criticTimeout, ct).ConfigureAwait(false);
+            var resp = await CallEndpointAsync(_criticEndpoint!, criticModel, msgs, 0.0, 180, disableThinking: true, reasoningEffort: null, chatTemplateKwargs: null, timeout: _criticTimeout, ct).ConfigureAwait(false);
             string clean = StripThinkTags(resp.Content);
             return string.IsNullOrWhiteSpace(clean) ? null : clean;
         }
@@ -1427,7 +1731,7 @@ public sealed partial class PeerBounceService
                 new() { Role = "system", Content = "You are a concise compiler/runtime code reviewer. In 2-4 crisp bullet points, pinpoint the exact bug in the failing code and the minimal fix needed to pass verification. No filler." },
                 new() { Role = "user", Content = userMsg.ToString() }
             };
-            var resp = await CallEndpointAsync(_criticEndpoint!, criticModel, msgs, 0.0, 220, disableThinking: true, timeout: _criticTimeout, ct).ConfigureAwait(false);
+            var resp = await CallEndpointAsync(_criticEndpoint!, criticModel, msgs, 0.0, 220, disableThinking: true, reasoningEffort: null, chatTemplateKwargs: null, timeout: _criticTimeout, ct).ConfigureAwait(false);
             string clean = StripThinkTags(resp.Content);
             return string.IsNullOrWhiteSpace(clean) ? null : clean;
         }
@@ -1516,13 +1820,23 @@ public sealed partial class PeerBounceService
         return string.IsNullOrWhiteSpace(fallback) ? "glacier-primary" : fallback;
     }
 
-    private async Task<(string Content, string FinishReason, int PromptTokens, int CompletionTokens)> CallEndpointAsync(
+    private sealed record EndpointCallResult(
+        string Content,
+        string? ReasoningContent,
+        string FinishReason,
+        int PromptTokens,
+        int CompletionTokens,
+        UpstreamTimings? Timings);
+
+    private async Task<EndpointCallResult> CallEndpointAsync(
         string endpoint,
         string modelId,
         ChatMessage[] messages,
         double temperature,
         int maxTokens,
         bool disableThinking,
+        string? reasoningEffort,
+        ChatTemplateKwargs? chatTemplateKwargs,
         TimeSpan? timeout,
         CancellationToken ct)
     {
@@ -1533,7 +1847,8 @@ public sealed partial class PeerBounceService
             Temperature = temperature,
             MaxTokens = maxTokens > 0 ? maxTokens : 1024,
             Stream = false,
-            ChatTemplateKwargs = disableThinking ? new ChatTemplateKwargs { EnableThinking = false } : null
+            ReasoningEffort = disableThinking || string.IsNullOrWhiteSpace(reasoningEffort) ? null : reasoningEffort,
+            ChatTemplateKwargs = disableThinking ? new ChatTemplateKwargs { EnableThinking = false } : chatTemplateKwargs
         };
 
         string reqJson = JsonSerializer.Serialize(payload, ServeJsonContext.Default.BounceChatPayload);
@@ -1551,6 +1866,7 @@ public sealed partial class PeerBounceService
 
         var completion = JsonSerializer.Deserialize(body, ServeJsonContext.Default.ChatCompletionResponse);
         string content = "";
+        string? reasoningContent = null;
         string finish = "stop";
         int pTok = 0, cTok = 0;
 
@@ -1558,6 +1874,7 @@ public sealed partial class PeerBounceService
         {
             var ch = completion.Choices[0];
             content = ch.Message?.Content ?? "";
+            reasoningContent = string.IsNullOrEmpty(ch.Message?.ReasoningContent) ? null : ch.Message!.ReasoningContent;
             finish = string.IsNullOrEmpty(ch.FinishReason) ? "stop" : ch.FinishReason;
         }
         if (completion?.Usage != null)
@@ -1566,6 +1883,6 @@ public sealed partial class PeerBounceService
             cTok = completion.Usage.CompletionTokens;
         }
 
-        return (content, finish, pTok, cTok);
+        return new EndpointCallResult(content, reasoningContent, finish, pTok, cTok, completion?.Timings);
     }
 }
