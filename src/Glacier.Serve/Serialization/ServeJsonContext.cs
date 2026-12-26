@@ -6,6 +6,33 @@ using System.Text.Json.Serialization;
 using Glacier.Serve.Inference.Batching;
 using Glacier.Serve.Inference.Routing;
 
+public sealed class UpstreamTimings
+{
+    [JsonPropertyName("prompt_n")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PromptN { get; set; }
+
+    [JsonPropertyName("prompt_ms")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? PromptMs { get; set; }
+
+    [JsonPropertyName("prompt_per_second")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? PromptPerSecond { get; set; }
+
+    [JsonPropertyName("predicted_n")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PredictedN { get; set; }
+
+    [JsonPropertyName("predicted_ms")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? PredictedMs { get; set; }
+
+    [JsonPropertyName("predicted_per_second")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? PredictedPerSecond { get; set; }
+}
+
 public sealed class ChatCompletionResponse
 {
     [JsonPropertyName("id")] public string Id { get; set; } = string.Empty;
@@ -14,6 +41,9 @@ public sealed class ChatCompletionResponse
     [JsonPropertyName("model")] public string Model { get; set; } = string.Empty;
     [JsonPropertyName("choices")] public List<ChatChoice> Choices { get; set; } = [];
     [JsonPropertyName("usage")] public ChatUsage? Usage { get; set; }
+    [JsonPropertyName("timings")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public UpstreamTimings? Timings { get; set; }
 }
 
 public sealed class ChatChoice
@@ -240,6 +270,9 @@ public sealed class BounceChatPayload
     [JsonPropertyName("temperature")] public double Temperature { get; init; }
     [JsonPropertyName("max_tokens")] public int MaxTokens { get; init; }
     [JsonPropertyName("stream")] public bool Stream { get; init; }
+    [JsonPropertyName("reasoning_effort")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReasoningEffort { get; init; }
     [JsonPropertyName("chat_template_kwargs")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ChatTemplateKwargs? ChatTemplateKwargs { get; init; }
@@ -255,6 +288,12 @@ public sealed class BounceChatRequest
     [JsonPropertyName("temperature")] public double Temperature { get; set; } = 0.0;
     [JsonPropertyName("max_tokens")] public int MaxTokens { get; set; } = 1024;
     [JsonPropertyName("stream")] public bool Stream { get; set; }
+    [JsonPropertyName("reasoning_effort")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReasoningEffort { get; set; }
+    [JsonPropertyName("chat_template_kwargs")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ChatTemplateKwargs? ChatTemplateKwargs { get; set; }
 }
 
 public sealed class ChatCompletionChunkResponse
@@ -520,6 +559,7 @@ public sealed class MediaLoadedEnginesDto
 [JsonSerializable(typeof(ChatTemplateKwargs))]
 [JsonSerializable(typeof(StreamOptions))]
 [JsonSerializable(typeof(ChatCompletionResponse))]
+[JsonSerializable(typeof(UpstreamTimings))]
 [JsonSerializable(typeof(ChatChoice))]
 [JsonSerializable(typeof(CompletionResponse))]
 [JsonSerializable(typeof(CompletionChoice))]

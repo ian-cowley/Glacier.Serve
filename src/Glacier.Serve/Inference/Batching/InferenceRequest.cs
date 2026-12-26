@@ -39,6 +39,10 @@ public sealed class ChatMessage
     [JsonPropertyName("content")]
     public string? Content { get; set; } = string.Empty;
 
+    [JsonPropertyName("reasoning_content")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReasoningContent { get; set; }
+
     [JsonPropertyName("tool_calls")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<OpenAiToolCall>? ToolCalls { get; set; }
