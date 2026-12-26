@@ -425,4 +425,52 @@ public sealed class M4bQuantizedKvCacheTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void CudaPagedTransformerRunner_EstimateModelVramBytes_UsesActualQuantizedTensorSizes()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"m4b_vram_est_{Guid.NewGuid():N}");
+        try
+        {
+            string f32Path = M4bTestHelpers.CreateSyntheticDenseGguf(
+                Path.Combine(tempDir, "f32"),
+                dim: 128,
+                ffnDim: 256,
+                nHeads: 4,
+                nHeadsKv: 2,
+                headDim: 32,
+                layers: 4,
+                vocabSize: 256,
+                maxSeqLen: 128,
+                useQ8Weights: false);
+            string q8Path = M4bTestHelpers.CreateSyntheticDenseGguf(
+                Path.Combine(tempDir, "q8"),
+                dim: 128,
+                ffnDim: 256,
+                nHeads: 4,
+                nHeadsKv: 2,
+                headDim: 32,
+                layers: 4,
+                vocabSize: 256,
+                maxSeqLen: 128,
+                useQ8Weights: true);
+
+            using var f32Gguf = GgufFile.Open(f32Path);
+            using var f32Weights = new ModelWeights(f32Gguf);
+            using var q8Gguf = GgufFile.Open(q8Path);
+            using var q8Weights = new ModelWeights(q8Gguf);
+
+            ulong f32Est = CudaPagedTransformerRunner.EstimateModelVramBytes(f32Weights);
+            ulong q8Est = CudaPagedTransformerRunner.EstimateModelVramBytes(q8Weights);
+
+            Assert.True(q8Est < f32Est, $"Q8_0 estimate ({q8Est}) should be strictly smaller than F32 estimate ({f32Est}).");
+            ulong weightDiff = f32Est - q8Est;
+            // F32 is 4 bytes/param vs Q8_0 ~1.0625 bytes/param across 4 layers + output head (~589,824 params -> ~1.7 MB delta)
+            Assert.True(weightDiff > 1_000_000UL, $"Expected >1 MB quantized weight savings vs F32, got {weightDiff} bytes.");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

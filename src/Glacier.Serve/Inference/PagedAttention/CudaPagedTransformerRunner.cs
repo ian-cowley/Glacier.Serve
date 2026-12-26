@@ -240,18 +240,33 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
             int maxBlocksPerSeq = (maxSeqLen + blockSize - 1) / blockSize;
 
             int effectiveMaxBatch = Math.Max(maxBatchSize, Qwen2GpuModel.MaxBatchSize);
+            ulong estimatedModelBytes = EstimateModelVramBytes(weights);
             var (poolBytesK, poolBytesV) = Qwen2GpuModel.GetPagedPoolByteSizes(
                 totalBlocks, layers, headsKv, headDim, vHeadDim, blockSize, resolvedPrecision);
             nuint blockTableBytes = checked((nuint)((long)effectiveMaxBatch * Math.Max(1, maxBlocksPerSeq) * sizeof(int)));
-
-            ulong estimatedModelBytes = EstimateModelVramBytes(weights);
             ulong requiredBytes = estimatedModelBytes + poolBytesK + poolBytesV + blockTableBytes + SafetyVramHeadroomBytes;
 
             var (freeBytes, _) = gpu.GetMemoryInfo();
+            if (freeBytes < requiredBytes && kvPrecision == KvCachePrecision.Auto && resolvedPrecision == KvCachePrecision.Fp16)
+            {
+                var (q8PoolK, q8PoolV) = Qwen2GpuModel.GetPagedPoolByteSizes(
+                    totalBlocks, layers, headsKv, headDim, vHeadDim, blockSize, KvCachePrecision.Q8_0);
+                ulong q8RequiredBytes = estimatedModelBytes + q8PoolK + q8PoolV + blockTableBytes + SafetyVramHeadroomBytes;
+                if (freeBytes >= q8RequiredBytes)
+                {
+                    GlacierDiagnostics.LogInformation(
+                        $"[CudaPagedTransformerRunner] Auto KV precision stepping down Fp16 -> Q8_0 to fit free VRAM ({freeBytes / (1024 * 1024)} MB free; Fp16 needed {requiredBytes / (1024 * 1024)} MB, Q8_0 needs {q8RequiredBytes / (1024 * 1024)} MB).");
+                    resolvedPrecision = KvCachePrecision.Q8_0;
+                    poolBytesK = q8PoolK;
+                    poolBytesV = q8PoolV;
+                    requiredBytes = q8RequiredBytes;
+                }
+            }
+
             if (freeBytes < requiredBytes)
             {
                 GlacierDiagnostics.LogWarning(
-                    $"[CudaPagedTransformerRunner] Insufficient free VRAM ({freeBytes / (1024 * 1024)} MB free < {requiredBytes / (1024 * 1024)} MB required); falling back to CPU.");
+                    $"[CudaPagedTransformerRunner] Insufficient free VRAM ({freeBytes / (1024 * 1024)} MB free < {requiredBytes / (1024 * 1024)} MB required; model+scratch={estimatedModelBytes / (1024 * 1024)} MB, kv={((ulong)poolBytesK + (ulong)poolBytesV) / (1024 * 1024)} MB [{resolvedPrecision}]); falling back to CPU.");
                 gpu.Dispose();
                 return false;
             }
@@ -930,22 +945,58 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
 
     private static bool IsSupportedBatchGemmType(GgufType type) => type is
         GgufType.Q4_K or
+        GgufType.Q5_K or
         GgufType.Q6_K or
         GgufType.Q8_0;
 
-    private static ulong EstimateModelVramBytes(ModelWeights weights)
+    internal static ulong EstimateModelVramBytes(ModelWeights weights)
     {
-        // Conservative upper-bound estimate of weights + batch scratch in VRAM
-        long dim = weights.EmbeddingLength;
-        long ffn = weights.FeedForwardLength;
-        long qDim = (long)weights.HeadCount * weights.HeadDim;
-        long kvDim = (long)weights.HeadCountKv * weights.HeadDim;
-        long perLayerParams = dim * (qDim + 2 * kvDim + dim + 3 * ffn);
-        long totalParams = perLayerParams * weights.BlockCount + dim * weights.VocabSize;
-        bool isF32 = weights.OutType == GgufType.F32 || (weights.BlockCount > 0 && weights.Layers[0].QType == GgufType.F32);
-        ulong weightBytes = isF32 ? (ulong)totalParams * 4UL : (ulong)totalParams; // ~1 byte/param upper bound for quantized GGUF
-        ulong scratchBytes = (ulong)((dim + qDim + 2 * kvDim + ffn * 2 + weights.VocabSize) * 4L * 40L);
-        return weightBytes + scratchBytes;
+        // Exact quantized byte footprint matching Qwen2GpuModel's uploaded tensors + single/batch/embd-cache scratch
+        int dim = weights.EmbeddingLength;
+        int ffn = weights.FeedForwardLength;
+        int headDim = weights.HeadDim;
+        int qDim = weights.HeadCount * headDim;
+        int kvDim = weights.HeadCountKv * headDim;
+        int maxAttnOut = Math.Max(dim, qDim);
+        int maxQ8K = Math.Max(dim, Math.Max(qDim, ffn));
+        int maxQ8KBlocks = (maxQ8K + 255) / 256;
+
+        ulong weightBytes = (ulong)dim * sizeof(float); // dOutNormWeight
+        weightBytes += (ulong)GgufTypes.GetRowBytes(weights.OutType, dim) * (ulong)weights.VocabSize;
+
+        for (int l = 0; l < weights.BlockCount; l++)
+        {
+            var lw = weights.Layers[l];
+            weightBytes += (ulong)dim * sizeof(float) * 2UL; // AttnNormWeight + FfnNormWeight
+            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.QType, dim) * (ulong)qDim;
+            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.KType, dim) * (ulong)kvDim;
+            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.VType, dim) * (ulong)kvDim;
+            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.AttnOutType, qDim) * (ulong)dim;
+            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.FfnGateType, dim) * (ulong)ffn;
+            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.FfnUpType, dim) * (ulong)ffn;
+            weightBytes += (ulong)GgufTypes.GetRowBytes(lw.FfnDownType, ffn) * (ulong)dim;
+
+            if (lw.QBias != null) weightBytes += (ulong)qDim * sizeof(float);
+            if (lw.KBias != null) weightBytes += (ulong)kvDim * sizeof(float);
+            if (lw.VBias != null) weightBytes += (ulong)kvDim * sizeof(float);
+            if (lw.AttnQNormWeight != null) weightBytes += (ulong)headDim * sizeof(float);
+            if (lw.AttnKNormWeight != null) weightBytes += (ulong)headDim * sizeof(float);
+        }
+
+        ulong singleScratch =
+            (ulong)(dim * 4L + qDim + kvDim * 2L + maxAttnOut + ffn * 3L + weights.VocabSize + 1024L) * sizeof(float)
+            + (ulong)maxQ8K
+            + (ulong)(((maxQ8K + 31) / 32) * 8L);
+
+        ulong batchScratch = (ulong)Qwen2GpuModel.MaxBatchSize * (
+            (ulong)(dim * 4L + qDim + kvDim * 2L + maxAttnOut + ffn * 3L) * sizeof(float)
+            + (ulong)maxQ8K
+            + (ulong)(((maxQ8K + 31) / 32) * 8L)
+            + (ulong)maxQ8KBlocks * (sizeof(float) + 8UL * sizeof(short)));
+
+        ulong embdCache = 4096UL * (ulong)dim * sizeof(float);
+
+        return weightBytes + singleScratch + batchScratch + embdCache;
     }
 
     public void Dispose()
