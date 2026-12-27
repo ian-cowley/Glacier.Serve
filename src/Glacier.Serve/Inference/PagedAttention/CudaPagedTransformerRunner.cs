@@ -50,6 +50,11 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     private IntPtr _dSwaVPool;
     private IntPtr _dSwaBlockTable;
     private readonly int _totalBlocks;
+    private readonly BlockTable?[] _lastUploadedBlockTables;
+    private readonly int[] _lastUploadedBlockCounts;
+    private readonly int[] _lastUploadedBlockHashes;
+    private readonly long[] _lastUploadedForkGens;
+    private long _blockForkGeneration;
     private readonly object _loraFallbackLock = new();
     private PagedTransformerRunner? _cpuLoraRunner;
     private PagedBlockPool? _hostLoraPool;
@@ -81,6 +86,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     public bool UsesCompactSwaKv => _useCompactSwa;
     public bool UsesExpertSlabCache => _gpuModel.UsesExpertSlabCache;
     public ExpertSlabCacheStats GetExpertSlabCacheStats() => _gpuModel.GetExpertSlabCacheStats();
+    public float ModesTopP => _gpuModel.ModesTopP;
+    public int MoeSpecBudget => _gpuModel.MoeSpecBudget;
+    public long PagedDecodeGraphLaunches => _gpuModel.PagedDecodeGraphLaunches;
     public bool IsDeviceLost => System.Threading.Volatile.Read(ref _deviceLost) != 0;
     public string? DeviceLostReason => _deviceLostReason;
 
@@ -259,6 +267,10 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         _maxSeqLen = maxSeqLen;
         _maxBatchSize = maxBatchSize;
         _maxBlocksPerSeq = maxBlocksPerSeq;
+        _lastUploadedBlockTables = new BlockTable?[Math.Max(1, maxBatchSize)];
+        _lastUploadedBlockCounts = new int[Math.Max(1, maxBatchSize)];
+        _lastUploadedBlockHashes = new int[Math.Max(1, maxBatchSize)];
+        _lastUploadedForkGens = new long[Math.Max(1, maxBatchSize)];
         _vocabSize = weights.VocabSize;
         _supportsNativeBatchGemm = supportsNativeBatchGemm;
         _requestedKvPrecision = requestedKvPrecision;
@@ -373,7 +385,9 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
         PrefillAttentionPrecision prefillPrecision,
         string? strixe2ColdDir,
         ulong extraReservedVramBytes,
-        [NotNullWhen(true)] out CudaPagedTransformerRunner? runner)
+        [NotNullWhen(true)] out CudaPagedTransformerRunner? runner,
+        float modesTopP = 0f,
+        int moeSpecBudget = 0)
     {
         runner = null;
         LastFallbackReason = null;
@@ -553,6 +567,8 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 allocateContiguousKvCache: false,
                 reservedVramBytes: totalReserveHeadroom);
             gpuModel.PrefillPrecision = prefillPrecision;
+            gpuModel.ModesTopP = modesTopP;
+            gpuModel.MoeSpecBudget = moeSpecBudget;
             if (!string.IsNullOrWhiteSpace(strixe2ColdDir))
             {
                 int strixeLayers = gpuModel.AttachStrixe2ColdDirectory(strixe2ColdDir);
@@ -1005,22 +1021,61 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
 
             UploadBlockTable(blockTable);
             IntPtr swaBt = GetSwaBlockTablePtr(blockTable);
-            for (int t = 0; t < tokens.Length; t++)
+            if (_gpuModel.MoeSpecBudget > 0 && _weights.IsMoe && tokens.Length > 1 && _supportsNativeBatchGemm)
             {
-                _gpuModel.ForwardPagedToken(
-                    tokens[t],
-                    startPos + t,
+                Span<float> hiddenOut = Span<float>.Empty;
+                float[]? targetHist = _pendingHiddenHistory;
+                if (targetHist == null && _historyEnabled)
+                    targetHist = _defaultGpuHiddenHistory ??= new float[checked(_maxSeqLen * _weights.EmbeddingLength)];
+                if (targetHist != null)
+                {
+                    int dim = _weights.EmbeddingLength;
+                    int off = startPos * dim;
+                    int needed = tokens.Length * dim;
+                    if (off + needed <= targetHist.Length)
+                        hiddenOut = targetHist.AsSpan(off, needed);
+                }
+
+                _gpuModel.VerifyPagedBatch(
+                    tokens,
+                    startPos,
                     _dKPool,
                     _dVPool,
                     _dBlockTable,
                     _blockSize,
                     _kvPrecision,
-                    logitsOut.Slice(t * _vocabSize, _vocabSize),
-                    computeLogits: true,
+                    logitsOut,
                     _dSwaKPool,
                     _dSwaVPool,
-                    swaBt);
-                CaptureGpuHiddenStateAt(startPos + t);
+                    swaBt,
+                    hiddenOut);
+
+                if (!hiddenOut.IsEmpty)
+                {
+                    int dim = _weights.EmbeddingLength;
+                    _lastGpuHidden ??= new float[dim];
+                    hiddenOut.Slice((tokens.Length - 1) * dim, dim).CopyTo(_lastGpuHidden);
+                }
+            }
+            else
+            {
+                for (int t = 0; t < tokens.Length; t++)
+                {
+                    _gpuModel.ForwardPagedToken(
+                        tokens[t],
+                        startPos + t,
+                        _dKPool,
+                        _dVPool,
+                        _dBlockTable,
+                        _blockSize,
+                        _kvPrecision,
+                        logitsOut.Slice(t * _vocabSize, _vocabSize),
+                        computeLogits: true,
+                        _dSwaKPool,
+                        _dSwaVPool,
+                        swaBt);
+                    CaptureGpuHiddenStateAt(startPos + t);
+                }
             }
 
             return true;
@@ -1255,6 +1310,7 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
                 "MemcpyDtoD(dVPool)");
 
             _hostLoraPool?.CopyBlockData(srcBlockId, dstBlockId, validTokens);
+            System.Threading.Interlocked.Increment(ref _blockForkGeneration);
         }
     }
 
@@ -1345,14 +1401,37 @@ public sealed unsafe class CudaPagedTransformerRunner : IPagedModelRunner, IHidd
     private void UploadBlockTable(BlockTable blockTable, int batchIndex = 0)
     {
         ReadOnlySpan<int> hostBlocks = blockTable.AsSpan();
-        if (hostBlocks.IsEmpty) return;
-        if (hostBlocks.Length > _maxBlocksPerSeq)
-            throw new ArgumentOutOfRangeException(nameof(blockTable), hostBlocks.Length, $"Sequence block count {hostBlocks.Length} exceeds maxBlocksPerSeq {_maxBlocksPerSeq}.");
+        int len = hostBlocks.Length;
+        if (len == 0) return;
+        if (len > _maxBlocksPerSeq)
+            throw new ArgumentOutOfRangeException(nameof(blockTable), len, $"Sequence block count {len} exceeds maxBlocksPerSeq {_maxBlocksPerSeq}.");
+
+        long forkGen = System.Threading.Volatile.Read(ref _blockForkGeneration);
+        int hash = 17;
+        for (int i = 0; i < len; i++)
+            hash = unchecked(hash * 31 + hostBlocks[i]);
+
+        if ((uint)batchIndex < (uint)_lastUploadedBlockTables.Length
+            && ReferenceEquals(_lastUploadedBlockTables[batchIndex], blockTable)
+            && _lastUploadedBlockCounts[batchIndex] == len
+            && _lastUploadedBlockHashes[batchIndex] == hash
+            && _lastUploadedForkGens[batchIndex] == forkGen)
+        {
+            return;
+        }
 
         IntPtr targetDevicePtr = _dBlockTable + (batchIndex * _maxBlocksPerSeq * sizeof(int));
         fixed (int* pBlocks = hostBlocks)
         {
-            _gpu.CopyToDevice(targetDevicePtr, (IntPtr)pBlocks, (nuint)(hostBlocks.Length * sizeof(int)));
+            _gpu.CopyToDevice(targetDevicePtr, (IntPtr)pBlocks, (nuint)(len * sizeof(int)));
+        }
+
+        if ((uint)batchIndex < (uint)_lastUploadedBlockTables.Length)
+        {
+            _lastUploadedBlockTables[batchIndex] = blockTable;
+            _lastUploadedBlockCounts[batchIndex] = len;
+            _lastUploadedBlockHashes[batchIndex] = hash;
+            _lastUploadedForkGens[batchIndex] = forkGen;
         }
     }
 

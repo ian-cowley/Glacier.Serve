@@ -88,6 +88,10 @@ public static class MetricsEndpoint
                 ClaspEnabled = engine?.IsClaspEnabled == true ? true : null,
                 ClaspRounds = engine?.IsClaspEnabled == true ? engine.SpeculativeClaspRounds : null,
                 Eagle3Rounds = engine?.IsEagle3Enabled == true ? engine.SpeculativeEagle3Rounds : null,
+                ModesTopP = engine is { ModesTopP: > 0f } ? engine.ModesTopP : null,
+                MoeSpecBudget = engine is { MoeSpecBudget: > 0 } ? engine.MoeSpecBudget : null,
+                MtpShortlistRows = engine is { MtpShortlistRows: > 0 } ? engine.MtpShortlistRows : null,
+                PagedDecodeGraphLaunches = engine is { PagedDecodeGraphLaunches: > 0 } ? engine.PagedDecodeGraphLaunches : null,
                 QuestPagesScored = questStats?.QuestPagesScored,
                 MFlashKvPrefetchesIssued = questStats?.LookaheadPrefetchesIssued,
                 MFlashKvPrefetchHits = questStats?.LookaheadPrefetchHits,
@@ -166,6 +170,34 @@ public static class MetricsEndpoint
                     sb.AppendLine("# HELP glacier_eagle3_rounds_total Total P-EAGLE / EAGLE-3 speculative draft rounds");
                     sb.AppendLine("# TYPE glacier_eagle3_rounds_total counter");
                     sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_eagle3_rounds_total {engine.SpeculativeEagle3Rounds}"));
+                }
+
+                if (engine.PagedDecodeGraphLaunches > 0)
+                {
+                    sb.AppendLine("# HELP glacier_paged_decode_graph_launches_total Total single-token PagedAttention decode steps executed via captured CUDA Graphs");
+                    sb.AppendLine("# TYPE glacier_paged_decode_graph_launches_total counter");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_paged_decode_graph_launches_total {engine.PagedDecodeGraphLaunches}"));
+                }
+
+                if (engine.ModesTopP > 0f)
+                {
+                    sb.AppendLine("# HELP glacier_modes_top_p Active normalized within-Top-K MoDES Top-P expert skipping threshold");
+                    sb.AppendLine("# TYPE glacier_modes_top_p gauge");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_modes_top_p {engine.ModesTopP:F4}"));
+                }
+
+                if (engine.MoeSpecBudget > 0)
+                {
+                    sb.AppendLine("# HELP glacier_moe_spec_budget Active MoE-Spec verify-only distinct expert budget per layer");
+                    sb.AppendLine("# TYPE glacier_moe_spec_budget gauge");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_moe_spec_budget {engine.MoeSpecBudget}"));
+                }
+
+                if (engine.MtpShortlistRows > 0)
+                {
+                    sb.AppendLine("# HELP glacier_mtp_shortlist_rows Active FR-Spec MTP draft vocabulary shortlist row count");
+                    sb.AppendLine("# TYPE glacier_mtp_shortlist_rows gauge");
+                    sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"glacier_mtp_shortlist_rows {engine.MtpShortlistRows}"));
                 }
 
                 if (engine.QuestKvStats is { } qStats)

@@ -182,6 +182,18 @@ public sealed class HealthCheckResponse
     [JsonPropertyName("eagle3_rounds")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? Eagle3Rounds { get; set; }
+    [JsonPropertyName("modes_top_p")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public float? ModesTopP { get; set; }
+    [JsonPropertyName("moe_spec_budget")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MoeSpecBudget { get; set; }
+    [JsonPropertyName("mtp_shortlist_rows")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MtpShortlistRows { get; set; }
+    [JsonPropertyName("paged_decode_graph_launches")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? PagedDecodeGraphLaunches { get; set; }
     [JsonPropertyName("quest_pages_scored")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? QuestPagesScored { get; set; }

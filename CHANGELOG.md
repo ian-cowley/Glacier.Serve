@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.15.2 (2026-12-27)
+
+- **NVIDIA CUDA Propagation Wave (`CudaPagedTransformerRunner`, `ContinuousBatchEngine`, `/health`, `/metrics`):** Added per-slot `UploadBlockTable` dirty-tracking cache (with fork-generation invalidation) eliminating 15/16 redundant H2D block-table copies during single-token decode; wired `modesTopP` (MoDES Top-P expert skipping), `moeSpecBudget` (opt-in MoE-Spec verify-only budgeting via `VerifyPagedBatch`), and `mtpShortlistRows` (FR-Spec frequency-ranked draft vocabulary shortlists) across `CudaPagedTransformerRunner` and `ContinuousBatchEngine`; exposed `paged_decode_graph_launches`, `modes_top_p`, `moe_spec_budget`, and `mtp_shortlist_rows` on `/health` and `/metrics`; aligned `Glacier.Inference 1.18.3` (Paged Decode CUDA Graphs for dense & zero-sync full-GPU MoE + zero-barrier warp-register `TQ3` decode).
+
 ## v1.15.1 (2026-12-26)
 
 - **CUDA `P-EAGLE` / `EAGLE-3` Sidecar VRAM Budgeting & Live Hidden-State Capture:** Added `extraReservedVramBytes` to `CudaPagedTransformerRunner.TryCreate` so `ContinuousBatchEngine` deducts the EAGLE-3 sidecar footprint before sizing `CudaExpertSlabCache` (preserving `512 MiB` Windows WDDM headroom) and shares a single `GpuContext` with `Eagle3DraftProvider`; wired GPU hidden-state capture across `ForwardToken`, `ForwardPrefillChunk`, `VerifyDraftChunk`, and `ForwardBatch` plus `(_mtpConfigured || _eagle3Configured)` gates in `ContinuousBatchEngine`; exposed `IsEagle3Enabled`, `eagle3_rounds` (`/health`), and `glacier_eagle3_rounds_total` (`/metrics`); aligned `Glacier.Inference 1.18.2`.
