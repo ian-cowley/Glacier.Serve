@@ -70,6 +70,10 @@ public sealed class ContinuousBatchEngine : IDisposable
     private readonly bool _enableClasp;
     private readonly double _claspKeepLayerRatio;
     private readonly KvTierMode _kvTierMode;
+    private readonly float _modesTopP;
+    private readonly int _moeSpecBudget;
+    private readonly int _mtpShortlistRows;
+    private readonly DraftVocabularySubset? _mtpShortlistSubset;
     private readonly RamTieredQsaKvPool? _questKvPool;
     private readonly PromptLookupDraftProvider _promptLookupProvider;
     private readonly CostGatedDraftPolicy _draftPolicy;
@@ -172,6 +176,10 @@ public sealed class ContinuousBatchEngine : IDisposable
     public QuestKvStats? QuestKvStats => _questKvPool?.GetQuestStats();
     public bool IsClaspEnabled => _enableClasp && _runner.SupportsClaspSelfSpeculation;
     public bool IsEagle3Enabled => _eagle3Configured;
+    public float ModesTopP => _runner is CudaPagedTransformerRunner cuda ? cuda.ModesTopP : _modesTopP;
+    public int MoeSpecBudget => _runner is CudaPagedTransformerRunner cuda ? cuda.MoeSpecBudget : _moeSpecBudget;
+    public int MtpShortlistRows => _mtpShortlistRows;
+    public long PagedDecodeGraphLaunches => _runner is CudaPagedTransformerRunner cuda ? cuda.PagedDecodeGraphLaunches : 0L;
     public int ActiveBatchSize => Volatile.Read(ref _activeSequenceCount);
     public int WaitingQueueLength => Volatile.Read(ref _waitingCount);
     public PagedBlockPool BlockPool => _pool;
@@ -290,7 +298,10 @@ public sealed class ContinuousBatchEngine : IDisposable
         PrefillAttentionPrecision prefillPrecision = PrefillAttentionPrecision.Auto,
         KvTierMode kvTierMode = KvTierMode.VramOnly,
         string? eagle3SidecarPath = null,
-        string? strixe2ColdDir = null)
+        string? strixe2ColdDir = null,
+        float modesTopP = 0f,
+        int moeSpecBudget = 0,
+        int mtpShortlistRows = 0)
         : this(
             modelPath,
             totalKvBlocks,
@@ -313,7 +324,10 @@ public sealed class ContinuousBatchEngine : IDisposable
             prefillPrecision: prefillPrecision,
             kvTierMode: kvTierMode,
             eagle3SidecarPath: eagle3SidecarPath,
-            strixe2ColdDir: strixe2ColdDir)
+            strixe2ColdDir: strixe2ColdDir,
+            modesTopP: modesTopP,
+            moeSpecBudget: moeSpecBudget,
+            mtpShortlistRows: mtpShortlistRows)
     {
     }
 
@@ -339,7 +353,10 @@ public sealed class ContinuousBatchEngine : IDisposable
         PrefillAttentionPrecision prefillPrecision = PrefillAttentionPrecision.Auto,
         KvTierMode kvTierMode = KvTierMode.VramOnly,
         string? eagle3SidecarPath = null,
-        string? strixe2ColdDir = null)
+        string? strixe2ColdDir = null,
+        float modesTopP = 0f,
+        int moeSpecBudget = 0,
+        int mtpShortlistRows = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
         ArgumentOutOfRangeException.ThrowIfLessThan(totalKvBlocks, 1);
@@ -377,6 +394,13 @@ public sealed class ContinuousBatchEngine : IDisposable
             _enableClasp = enableClasp;
             _claspKeepLayerRatio = Math.Clamp(claspKeepLayerRatio, 0.1, 1.0);
             _kvTierMode = kvTierMode;
+            _modesTopP = (float.IsFinite(modesTopP) && modesTopP > 0f && modesTopP < 1f) ? modesTopP : 0f;
+            _moeSpecBudget = moeSpecBudget > 0 ? moeSpecBudget : 0;
+            _mtpShortlistRows = mtpShortlistRows > 0 ? mtpShortlistRows : 0;
+            if (_mtpShortlistRows > 0)
+            {
+                _mtpShortlistSubset = DraftVocabularySubset.CreateForShortlist(_weights.VocabSize, _mtpShortlistRows, _tokenizer);
+            }
             _promptLookupProvider = new PromptLookupDraftProvider(minMatchLength: 2, maxMatchLength: 4);
             _draftPolicy = new CostGatedDraftPolicy();
 
@@ -423,7 +447,9 @@ public sealed class ContinuousBatchEngine : IDisposable
                 prefillPrecision: prefillPrecision,
                 strixe2ColdDir: strixe2ColdDir,
                 extraReservedVramBytes: eagle3ReservedVramBytes,
-                out var cudaRunner))
+                out var cudaRunner,
+                modesTopP: _modesTopP,
+                moeSpecBudget: _moeSpecBudget))
             {
                 _runner = cudaRunner;
                 _pool = new PagedBlockPool(
@@ -2117,12 +2143,12 @@ public sealed class ContinuousBatchEngine : IDisposable
     {
         if (_mtpSidecarPath != null)
         {
-            return MtpDraftProvider.LoadFromSidecar(trunk, _weights, _maxSeqLen, _mtpSidecarPath);
+            return MtpDraftProvider.LoadFromSidecar(trunk, _weights, _maxSeqLen, _mtpSidecarPath, _mtpShortlistSubset);
         }
 
         if (_weights.EmbeddedMtpBlockIndex >= 0)
         {
-            return MtpDraftProvider.TryCreateFromModel(trunk, _weights, _maxSeqLen);
+            return MtpDraftProvider.TryCreateFromModel(trunk, _weights, _maxSeqLen, _mtpShortlistSubset);
         }
 
         return null;
