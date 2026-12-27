@@ -296,7 +296,7 @@ public sealed class PhaseA3ServeWiringTests
                 useGpu: GpuContext.IsSupported,
                 prefillChunkSize: 64,
                 defaultMaxReasoningTokens: 0,
-                kvCachePrecision: KvCachePrecision.TurboQuant3,
+                kvCachePrecision: GpuContext.IsSupported ? KvCachePrecision.TurboQuant3 : KvCachePrecision.Fp16,
                 enableSpeculativeDecoding: false,
                 maxDraftTokens: 0,
                 speculativeBatchThreshold: 4,
