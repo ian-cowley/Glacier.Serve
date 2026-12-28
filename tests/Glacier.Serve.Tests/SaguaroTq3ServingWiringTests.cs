@@ -217,17 +217,35 @@ public sealed class SaguaroTq3ServingWiringTests
             }
         };
 
+        long steadyAllocBytes = RunZeroAllocRoundsSync(coordinator, client, syncDraft, prefetch, resolve, vocab.Length, warmupRounds: 15, measuredRounds: 30);
+
+        Assert.Equal(0L, steadyAllocBytes);
+        var status = coordinator.GetStatusDto();
+        Assert.Equal(45, status.TotalRounds);
+        Assert.True(status.CacheHitRate >= 0.90, $"Expected high Saguaro cache hit rate, got {status.CacheHitRate:F3}");
+        Assert.Equal(0L, status.JuDiProtectedNonExactAccepts);
+    }
+
+    private static long RunZeroAllocRoundsSync(
+        SaguaroServingCoordinator coordinator,
+        Socket client,
+        SaguaroSyncDraftCallback syncDraft,
+        SaguaroPrefetchCallback prefetch,
+        SaguaroTokenTextResolver resolve,
+        int vocabLen,
+        int warmupRounds,
+        int measuredRounds)
+    {
         coordinator.BeginSequence();
         int seqPos = 0;
         int prevAccepted = 0;
         int prevBonus = -1;
         Span<int> bonusPreds = stackalloc int[2];
 
-        // Warmup 10 rounds so JIT / socket buffers / background thread settle
-        for (int r = 0; r < 10; r++)
+        for (int r = 0; r < warmupRounds; r++)
         {
-            bonusPreds[0] = (seqPos + 4) % vocab.Length;
-            bonusPreds[1] = (seqPos + 5) % vocab.Length;
+            bonusPreds[0] = (seqPos + 4) % vocabLen;
+            bonusPreds[1] = (seqPos + 5) % vocabLen;
             Assert.True(coordinator.ExecuteOverlappedRoundZeroAlloc(
                 client, sequenceId: 77, seqPos, 4, prevAccepted, prevBonus,
                 bonusPreds, syncDraft, prefetch, resolve,
@@ -237,12 +255,11 @@ public sealed class SaguaroTq3ServingWiringTests
             seqPos += vh.AcceptedCount + 1;
         }
 
-        // Measure strictly 0 B GC heap allocations across 30 steady-state rounds
         long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-        for (int r = 0; r < 30; r++)
+        for (int r = 0; r < measuredRounds; r++)
         {
-            bonusPreds[0] = (seqPos + 4) % vocab.Length;
-            bonusPreds[1] = (seqPos + 5) % vocab.Length;
+            bonusPreds[0] = (seqPos + 4) % vocabLen;
+            bonusPreds[1] = (seqPos + 5) % vocabLen;
             Assert.True(coordinator.ExecuteOverlappedRoundZeroAlloc(
                 client, sequenceId: 77, seqPos, 4, prevAccepted, prevBonus,
                 bonusPreds, syncDraft, prefetch, resolve,
@@ -251,13 +268,7 @@ public sealed class SaguaroTq3ServingWiringTests
             prevBonus = vh.BonusTokenId;
             seqPos += vh.AcceptedCount + 1;
         }
-        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
-
-        Assert.Equal(0L, allocAfter - allocBefore);
-        var status = coordinator.GetStatusDto();
-        Assert.Equal(40, status.TotalRounds);
-        Assert.True(status.CacheHitRate >= 0.90, $"Expected high Saguaro cache hit rate, got {status.CacheHitRate:F3}");
-        Assert.Equal(0L, status.JuDiProtectedNonExactAccepts);
+        return GC.GetAllocatedBytesForCurrentThread() - allocBefore;
     }
 
     [Fact]

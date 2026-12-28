@@ -324,8 +324,10 @@ public sealed class SaguaroServingCoordinator : IDisposable
     }
 
     /// <summary>
-    /// Connects a raw <c>TCP_NODELAY</c> socket to the configured <see cref="SaguaroSpeculationConfig.TargetDiscoHost"/>
+    /// Connects a raw blocking <c>TCP_NODELAY</c> socket to the configured <see cref="SaguaroSpeculationConfig.TargetDiscoHost"/>
     /// and <see cref="SaguaroSpeculationConfig.TargetDiscoPort"/>.
+    /// Uses native blocking connect (instead of Linux epoll <c>ConnectAsync</c>) so subsequent synchronous
+    /// <see cref="ExecuteOverlappedRoundZeroAlloc"/> socket reads stay strictly 0 B allocation on Linux and Windows.
     /// </summary>
     public static async ValueTask<Socket> ConnectDiscoSocketAsync(string host, int port, CancellationToken ct = default)
     {
@@ -338,7 +340,7 @@ public sealed class SaguaroServingCoordinator : IDisposable
         };
         try
         {
-            await socket.ConnectAsync(host, port, ct).ConfigureAwait(false);
+            await Task.Run(() => socket.Connect(host, port), ct).ConfigureAwait(false);
             return socket;
         }
         catch
