@@ -680,6 +680,11 @@ public sealed class MediaLoadedEnginesDto
 [JsonSerializable(typeof(RoutingExplainResponse))]
 [JsonSerializable(typeof(RoutingCandidateDto))]
 [JsonSerializable(typeof(List<RoutingCandidateDto>))]
+[JsonSerializable(typeof(SaguaroSpeculationConfig))]
+[JsonSerializable(typeof(Tq3DisaggregationConfig))]
+[JsonSerializable(typeof(SaguaroStatusDto))]
+[JsonSerializable(typeof(Tq3DisaggregationStatusDto))]
+[JsonSerializable(typeof(Tq3DisaggregationExplainDto))]
 public partial class ServeJsonContext : JsonSerializerContext
 {
 }

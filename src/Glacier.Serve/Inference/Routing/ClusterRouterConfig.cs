@@ -42,6 +42,22 @@ public sealed partial class ClusterRouterConfig
     [JsonPropertyName("rules")]
     public List<RoutingRuleConfig> Rules { get; set; } = [];
 
+    /// <summary>
+    /// Optional Cross-PC Async Saguaro + 128B DISCO + opt-in JuDi speculative serving configuration.
+    /// Disabled by default for backwards compatibility.
+    /// </summary>
+    [JsonPropertyName("saguaro_speculation")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SaguaroSpeculationConfig? SaguaroSpeculation { get; set; }
+
+    /// <summary>
+    /// Optional TQ3 3-bit KV cache disaggregated prefill-decode routing and streaming configuration.
+    /// Disabled by default for backwards compatibility.
+    /// </summary>
+    [JsonPropertyName("tq3_disaggregation")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Tq3DisaggregationConfig? Tq3Disaggregation { get; set; }
+
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]*$")]
     private static partial Regex EnvVarNameRegex();
 
@@ -156,6 +172,9 @@ public sealed partial class ClusterRouterConfig
                 }
             }
         }
+
+        SaguaroSpeculation?.Validate();
+        Tq3Disaggregation?.Validate();
     }
 }
 
@@ -326,6 +345,14 @@ public sealed class ClusterRouterStatusResponse
 
     [JsonPropertyName("nodes")]
     public List<ClusterNodeStatusDto> Nodes { get; set; } = [];
+
+    [JsonPropertyName("saguaro_speculation")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SaguaroStatusDto? SaguaroSpeculation { get; set; }
+
+    [JsonPropertyName("tq3_disaggregation")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Tq3DisaggregationStatusDto? Tq3Disaggregation { get; set; }
 }
 
 public sealed class ClusterNodeStatusDto
@@ -407,6 +434,224 @@ public sealed class RoutingExplainResponse
 
     [JsonPropertyName("candidates")]
     public List<RoutingCandidateDto> Candidates { get; set; } = [];
+
+    [JsonPropertyName("saguaro_speculation_eligible")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SaguaroSpeculationEligible { get; set; }
+
+    [JsonPropertyName("tq3_disaggregation")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Tq3DisaggregationExplainDto? Tq3Disaggregation { get; set; }
+}
+
+/// <summary>
+/// Declarative configuration for Cross-PC Async Saguaro geometric fan-out + 128-byte DISCO
+/// TCP_NODELAY speculative coordination + opt-in JuDi delimiter-aware divergence gating.
+/// </summary>
+public sealed class SaguaroSpeculationConfig
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("draft_node_id")]
+    public string? DraftNodeId { get; set; }
+
+    [JsonPropertyName("target_node_id")]
+    public string? TargetNodeId { get; set; }
+
+    [JsonPropertyName("target_disco_host")]
+    public string? TargetDiscoHost { get; set; }
+
+    [JsonPropertyName("target_disco_port")]
+    public int TargetDiscoPort { get; set; }
+
+    [JsonPropertyName("fanout_budget")]
+    public int FanoutBudget { get; set; } = 4;
+
+    [JsonPropertyName("alpha_estimate")]
+    public float AlphaEstimate { get; set; } = 0.68f;
+
+    [JsonPropertyName("enable_judi")]
+    public bool EnableJuDi { get; set; }
+
+    [JsonPropertyName("judi_tau")]
+    public float JuDiTau { get; set; } = 0.70f;
+
+    [JsonPropertyName("max_draft_tokens")]
+    public int MaxDraftTokens { get; set; } = 4;
+
+    public void Validate()
+    {
+        if (FanoutBudget < 0 || FanoutBudget > Glacier.Cluster.Inference.Pipeline.SaguaroFanoutCoordinator.MaxSupportedBudget)
+        {
+            throw new InvalidOperationException(
+                $"saguaro_speculation.fanout_budget ({FanoutBudget}) must be in [0, {Glacier.Cluster.Inference.Pipeline.SaguaroFanoutCoordinator.MaxSupportedBudget}].");
+        }
+
+        if (!float.IsFinite(AlphaEstimate) || AlphaEstimate <= 0f || AlphaEstimate >= 1f)
+        {
+            throw new InvalidOperationException("saguaro_speculation.alpha_estimate must be finite and in (0, 1).");
+        }
+
+        if (!float.IsFinite(JuDiTau) || JuDiTau <= 0f || JuDiTau > 1f)
+        {
+            throw new InvalidOperationException("saguaro_speculation.judi_tau must be finite and in (0, 1].");
+        }
+
+        if (MaxDraftTokens < 1 || MaxDraftTokens > Glacier.Cluster.Protocol.Inference.DiscoDraftPayload.MaxDraftTokens)
+        {
+            throw new InvalidOperationException(
+                $"saguaro_speculation.max_draft_tokens ({MaxDraftTokens}) must be in [1, {Glacier.Cluster.Protocol.Inference.DiscoDraftPayload.MaxDraftTokens}].");
+        }
+
+        if (TargetDiscoPort < 0 || TargetDiscoPort > 65535)
+        {
+            throw new InvalidOperationException($"saguaro_speculation.target_disco_port ({TargetDiscoPort}) must be in [0, 65535].");
+        }
+    }
+}
+
+/// <summary>
+/// Declarative configuration for TQ3 3-bit KV disaggregated prefill-decode routing and
+/// layer-pipelined TCP_NODELAY KV streaming.
+/// </summary>
+public sealed class Tq3DisaggregationConfig
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("prefill_peer_node_id")]
+    public string? PrefillPeerNodeId { get; set; }
+
+    [JsonPropertyName("decode_peer_node_id")]
+    public string? DecodePeerNodeId { get; set; }
+
+    [JsonPropertyName("decode_peer_tq3_host")]
+    public string? DecodePeerTq3Host { get; set; }
+
+    [JsonPropertyName("decode_peer_tq3_port")]
+    public int DecodePeerTq3Port { get; set; }
+
+    [JsonPropertyName("local_prefill_tok_per_sec")]
+    public double LocalPrefillTokPerSec { get; set; } = 435.0;
+
+    [JsonPropertyName("remote_prefill_tok_per_sec")]
+    public double RemotePrefillTokPerSec { get; set; } = 1200.0;
+
+    [JsonPropertyName("wire_bandwidth_mb_per_sec")]
+    public double WireBandwidthMBps { get; set; } = 111.4;
+
+    [JsonPropertyName("bytes_per_token")]
+    public int BytesPerToken { get; set; } = Glacier.Cluster.Transport.Tq3DisaggregationRouterPolicy.DefaultTq3BytesPerToken;
+
+    [JsonPropertyName("pack_ms_per_token")]
+    public double PackMsPerToken { get; set; } = 0.00696;
+
+    [JsonPropertyName("fixed_setup_overhead_ms")]
+    public double FixedSetupOverheadMs { get; set; } = 50.0;
+
+    [JsonPropertyName("layer_pipelined")]
+    public bool LayerPipelined { get; set; } = true;
+
+    [JsonPropertyName("remote_fits_model_in_memory")]
+    public bool RemoteFitsModelInMemory { get; set; } = true;
+
+    [JsonPropertyName("total_layers")]
+    public ushort TotalLayers { get; set; } = 25;
+
+    [JsonPropertyName("kv_heads")]
+    public ushort KvHeads { get; set; } = 1;
+
+    [JsonPropertyName("head_dim")]
+    public ushort HeadDim { get; set; } = 256;
+
+    public void Validate()
+    {
+        if (!double.IsFinite(LocalPrefillTokPerSec) || LocalPrefillTokPerSec <= 0.0)
+            throw new InvalidOperationException("tq3_disaggregation.local_prefill_tok_per_sec must be > 0.");
+        if (!double.IsFinite(RemotePrefillTokPerSec) || RemotePrefillTokPerSec <= 0.0)
+            throw new InvalidOperationException("tq3_disaggregation.remote_prefill_tok_per_sec must be > 0.");
+        if (!double.IsFinite(WireBandwidthMBps) || WireBandwidthMBps <= 0.0)
+            throw new InvalidOperationException("tq3_disaggregation.wire_bandwidth_mb_per_sec must be > 0.");
+        if (BytesPerToken < 1)
+            throw new InvalidOperationException("tq3_disaggregation.bytes_per_token must be >= 1.");
+        if (!double.IsFinite(PackMsPerToken) || PackMsPerToken < 0.0)
+            throw new InvalidOperationException("tq3_disaggregation.pack_ms_per_token must be >= 0.");
+        if (!double.IsFinite(FixedSetupOverheadMs) || FixedSetupOverheadMs < 0.0)
+            throw new InvalidOperationException("tq3_disaggregation.fixed_setup_overhead_ms must be >= 0.");
+        if (TotalLayers < 1)
+            throw new InvalidOperationException("tq3_disaggregation.total_layers must be >= 1.");
+        if (KvHeads < 1)
+            throw new InvalidOperationException("tq3_disaggregation.kv_heads must be >= 1.");
+        if (HeadDim < 8 || (HeadDim % 8) != 0)
+            throw new InvalidOperationException("tq3_disaggregation.head_dim must be a positive multiple of 8.");
+        if (DecodePeerTq3Port < 0 || DecodePeerTq3Port > 65535)
+            throw new InvalidOperationException($"tq3_disaggregation.decode_peer_tq3_port ({DecodePeerTq3Port}) must be in [0, 65535].");
+    }
+}
+
+/// <summary>
+/// Live telemetry snapshot for Saguaro/DISCO/JuDi speculative serving exposed on <c>GET /api/router/status</c>.
+/// </summary>
+public sealed class SaguaroStatusDto
+{
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    [JsonPropertyName("draft_node_id")] public string? DraftNodeId { get; set; }
+    [JsonPropertyName("target_node_id")] public string? TargetNodeId { get; set; }
+    [JsonPropertyName("fanout_budget")] public int FanoutBudget { get; set; }
+    [JsonPropertyName("judi_enabled")] public bool JuDiEnabled { get; set; }
+    [JsonPropertyName("judi_tau")] public float JuDiTau { get; set; }
+    [JsonPropertyName("total_rounds")] public long TotalRounds { get; set; }
+    [JsonPropertyName("total_tokens_emitted")] public long TotalTokensEmitted { get; set; }
+    [JsonPropertyName("cache_lookups")] public long CacheLookups { get; set; }
+    [JsonPropertyName("cache_hits")] public long CacheHits { get; set; }
+    [JsonPropertyName("cache_hit_rate")] public double CacheHitRate { get; set; }
+    [JsonPropertyName("accept_all_hits")] public long AcceptAllHits { get; set; }
+    [JsonPropertyName("reject_recovery_hits")] public long RejectRecoveryHits { get; set; }
+    [JsonPropertyName("mean_tokens_per_round")] public double MeanTokensPerRound { get; set; }
+    [JsonPropertyName("mean_wire_rtt_ms")] public double MeanWireRttMs { get; set; }
+    [JsonPropertyName("mean_draft_stall_ms")] public double MeanDraftStallMs { get; set; }
+    [JsonPropertyName("judi_exact_accepts")] public long JuDiExactAccepts { get; set; }
+    [JsonPropertyName("judi_relaxed_accepts")] public long JuDiRelaxedAccepts { get; set; }
+    [JsonPropertyName("judi_rejects")] public long JuDiRejects { get; set; }
+    [JsonPropertyName("judi_protected_span_evals")] public long JuDiProtectedSpanEvals { get; set; }
+    [JsonPropertyName("judi_protected_non_exact_accepts")] public long JuDiProtectedNonExactAccepts { get; set; }
+}
+
+/// <summary>
+/// Live telemetry snapshot for TQ3 3-bit KV disaggregated prefill-decode exposed on <c>GET /api/router/status</c>.
+/// </summary>
+public sealed class Tq3DisaggregationStatusDto
+{
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    [JsonPropertyName("prefill_peer_node_id")] public string? PrefillPeerNodeId { get; set; }
+    [JsonPropertyName("decode_peer_node_id")] public string? DecodePeerNodeId { get; set; }
+    [JsonPropertyName("break_even_prompt_tokens")] public int BreakEvenPromptTokens { get; set; }
+    [JsonPropertyName("wire_bandwidth_mb_per_sec")] public double WireBandwidthMBps { get; set; }
+    [JsonPropertyName("layer_pipelined")] public bool LayerPipelined { get; set; }
+    [JsonPropertyName("remote_fits_model_in_memory")] public bool RemoteFitsModelInMemory { get; set; }
+    [JsonPropertyName("total_routed_requests")] public long TotalRoutedRequests { get; set; }
+    [JsonPropertyName("disaggregated_requests")] public long DisaggregatedRequests { get; set; }
+    [JsonPropertyName("local_prefill_requests")] public long LocalPrefillRequests { get; set; }
+    [JsonPropertyName("total_kv_layers_transferred")] public long TotalKvLayersTransferred { get; set; }
+    [JsonPropertyName("total_kv_bytes_transferred")] public long TotalKvBytesTransferred { get; set; }
+    [JsonPropertyName("last_transfer_mib_per_sec")] public double LastTransferMiBPerSec { get; set; }
+    [JsonPropertyName("last_transfer_wall_ms")] public double LastTransferWallMs { get; set; }
+    [JsonPropertyName("failed_transfers")] public long FailedTransfers { get; set; }
+}
+
+/// <summary>
+/// Per-request TQ3 disaggregation routing explanation surfaced on <c>POST /api/router/explain</c>.
+/// </summary>
+public sealed class Tq3DisaggregationExplainDto
+{
+    [JsonPropertyName("disaggregate_to_remote_peer")] public bool DisaggregateToRemotePeer { get; set; }
+    [JsonPropertyName("break_even_prompt_tokens")] public int BreakEvenPromptTokens { get; set; }
+    [JsonPropertyName("estimated_local_prefill_ms")] public double EstimatedLocalPrefillMs { get; set; }
+    [JsonPropertyName("estimated_disagg_prefill_ms")] public double EstimatedDisaggPrefillMs { get; set; }
+    [JsonPropertyName("wire_ms_per_token")] public double WireMsPerToken { get; set; }
+    [JsonPropertyName("prefill_peer_node_id")] public string? PrefillPeerNodeId { get; set; }
+    [JsonPropertyName("decode_peer_node_id")] public string? DecodePeerNodeId { get; set; }
 }
 
 public sealed class RoutingCandidateDto

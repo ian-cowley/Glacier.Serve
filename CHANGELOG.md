@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.15.3 (2026-12-28)
+
+- **Cross-PC Async `Saguaro`/`DISCO`/`JuDi` & `TQ3` KV Disaggregation Serving Wiring (`ClusterModelRouter`, `DistributedSpeculativeServingCoordinator`, `/api/router/status`, `/api/router/explain`):** Wired `Glacier.Cluster 1.6.0` (`SaguaroFanoutCoordinator`, `DiscoSpecFrame`, `JuDiDivergenceGate`, `Tq3KvDisaggregationTransport`, `Tq3DisaggregationRouterPolicy`) directly into `Glacier.Serve`'s multi-node serving pipeline with `SaguaroServingCoordinator`, `SaguaroDiscoTargetServer`, `Tq3DisaggregationCoordinator`, and `Tq3KvPeerReceiverServer`; added break-even `TQ3` prefill routing, live `TCP_NODELAY` `128 B` DISCO speculative loops (`0 B` steady hot-loop GC alloc, `0` non-exact tokens inside `<tool_call>`/JSON/code fences), and full AOT-serializable telemetry on `GET /api/router/status` and `POST /api/router/explain`.
+
 ## v1.15.2 (2026-12-27)
 
 - **NVIDIA CUDA Propagation Wave (`CudaPagedTransformerRunner`, `ContinuousBatchEngine`, `/health`, `/metrics`):** Added per-slot `UploadBlockTable` dirty-tracking cache (with fork-generation invalidation) eliminating 15/16 redundant H2D block-table copies during single-token decode; wired `modesTopP` (MoDES Top-P expert skipping), `moeSpecBudget` (opt-in MoE-Spec verify-only budgeting via `VerifyPagedBatch`), and `mtpShortlistRows` (FR-Spec frequency-ranked draft vocabulary shortlists) across `CudaPagedTransformerRunner` and `ContinuousBatchEngine`; exposed `paged_decode_graph_launches`, `modes_top_p`, `moe_spec_budget`, and `mtp_shortlist_rows` on `/health` and `/metrics`; aligned `Glacier.Inference 1.18.3` (Paged Decode CUDA Graphs for dense & zero-sync full-GPU MoE + zero-barrier warp-register `TQ3` decode).

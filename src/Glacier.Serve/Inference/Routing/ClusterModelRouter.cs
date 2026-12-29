@@ -3,6 +3,7 @@ namespace Glacier.Serve.Inference.Routing;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -12,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Cluster.Transport;
 using Glacier.Serve.Core;
 using Glacier.Serve.Diagnostics;
 using Glacier.Serve.Serialization;
@@ -39,11 +41,33 @@ public sealed class ClusterModelRouter : IDisposable
     private readonly bool _ownsHttpClient;
     private readonly Dictionary<string, NodeRuntimeState> _states = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ModelNodeConfig> _allNodes;
+    private readonly SaguaroServingCoordinator? _saguaroCoordinator;
+    private readonly Tq3DisaggregationCoordinator? _tq3Coordinator;
+    private SaguaroChatCompletionHandler? _saguaroChatHandler;
+    private Action<int, Memory<byte>>? _tq3LayerPacker;
     private CancellationTokenSource? _healthCts;
     private Task? _healthLoopTask;
     private bool _disposed;
 
     public ClusterRouterConfig Config => _config;
+    public SaguaroServingCoordinator? SaguaroCoordinator => _saguaroCoordinator;
+    public Tq3DisaggregationCoordinator? Tq3Coordinator => _tq3Coordinator;
+
+    /// <summary>
+    /// Registers a live Saguaro/DISCO/JuDi speculative completion handler invoked by
+    /// <see cref="ForwardAsync"/> on non-embedding chat completions when
+    /// <see cref="ClusterRouterConfig.SaguaroSpeculation"/> is enabled.
+    /// </summary>
+    public void AttachSaguaroChatHandler(SaguaroChatCompletionHandler? handler) =>
+        _saguaroChatHandler = handler;
+
+    /// <summary>
+    /// Registers the TQ3 KV layer packing callback invoked when a long-context prompt crosses
+    /// <see cref="Tq3DisaggregationRouterPolicy.ComputeBreakEvenPromptTokens"/> and streams over
+    /// <see cref="Tq3KvDisaggregationTransport"/>.
+    /// </summary>
+    public void AttachTq3LayerPacker(Action<int, Memory<byte>>? layerPacker) =>
+        _tq3LayerPacker = layerPacker;
 
     public ClusterModelRouter(ClusterRouterConfig config, HttpClient? httpClient = null)
     {
@@ -81,6 +105,16 @@ public sealed class ClusterModelRouter : IDisposable
         foreach (var node in _allNodes)
         {
             _states[node.Id] = new NodeRuntimeState(node);
+        }
+
+        if (config.SaguaroSpeculation is { Enabled: true } saguaroCfg)
+        {
+            _saguaroCoordinator = new SaguaroServingCoordinator(saguaroCfg);
+        }
+
+        if (config.Tq3Disaggregation is { Enabled: true } tq3Cfg)
+        {
+            _tq3Coordinator = new Tq3DisaggregationCoordinator(tq3Cfg);
         }
     }
 
@@ -234,12 +268,109 @@ public sealed class ClusterModelRouter : IDisposable
             return;
         }
 
+        // 1. Live Cross-PC Async Saguaro + DISCO + JuDi Speculative Chat Path (when enabled & handler attached)
+        if (!features.IsEmbeddings &&
+            _saguaroCoordinator is not null &&
+            _saguaroChatHandler is not null)
+        {
+            var targetNode = ResolvePreferredNode(decision.Candidates, _saguaroCoordinator.Config.TargetNodeId) ?? decision.Candidates[0];
+            ChatCompletionResponse? specResponse = await _saguaroChatHandler(
+                features,
+                originalBody,
+                targetNode,
+                _saguaroCoordinator,
+                ctx.RequestAborted).ConfigureAwait(false);
+
+            if (specResponse is not null)
+            {
+                var statusSnap = _saguaroCoordinator.GetStatusDto();
+                ctx.Response.StatusCode = 200;
+                ctx.Response.Headers["X-Glacier-Node"] = targetNode.Id;
+                ctx.Response.Headers["X-Glacier-Model"] = targetNode.UpstreamModel;
+                ctx.Response.Headers["X-Glacier-Rule"] = decision.RuleName;
+                ctx.Response.Headers["X-Glacier-Saguaro-Enabled"] = "true";
+                ctx.Response.Headers["X-Glacier-Saguaro-Fanout"] = statusSnap.FanoutBudget.ToString(CultureInfo.InvariantCulture);
+                ctx.Response.Headers["X-Glacier-Saguaro-Cache-HitRate"] = statusSnap.CacheHitRate.ToString("F4", CultureInfo.InvariantCulture);
+                ctx.Response.Headers["X-Glacier-JuDi-Enabled"] = statusSnap.JuDiEnabled ? "true" : "false";
+                ctx.Response.Headers["X-Glacier-JuDi-Protected-NonExact"] = statusSnap.JuDiProtectedNonExactAccepts.ToString(CultureInfo.InvariantCulture);
+
+                await ctx.Response.WriteJsonAsync(
+                    specResponse,
+                    ServeJsonContext.Default.ChatCompletionResponse,
+                    ctx.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        // 2. TQ3 3-Bit KV Disaggregated Prefill-Decode Break-Even Policy & Live Wire Streaming
+        Tq3RoutingDecision? tq3Decision = null;
+        Tq3KvTransferMetrics? tq3Transfer = null;
+        ulong tq3SeqId = 0;
+        IReadOnlyList<ModelNodeConfig> candidateList = decision.Candidates;
+
+        if (!features.IsEmbeddings && _tq3Coordinator is not null)
+        {
+            var eval = _tq3Coordinator.EvaluatePrefillRouting(features.EstimatedContextTokens);
+            tq3Decision = eval;
+
+            if (eval.DisaggregateToRemotePeer)
+            {
+                var tq3Cfg = _tq3Coordinator.Config;
+                if (!string.IsNullOrWhiteSpace(tq3Cfg.DecodePeerTq3Host) &&
+                    tq3Cfg.DecodePeerTq3Port > 0 &&
+                    _tq3LayerPacker is not null)
+                {
+                    tq3SeqId = _tq3Coordinator.AllocateSequenceId();
+                    try
+                    {
+                        tq3Transfer = await _tq3Coordinator.StreamPrefillKvAsync(
+                            tq3Cfg.DecodePeerTq3Host,
+                            tq3Cfg.DecodePeerTq3Port,
+                            tq3SeqId,
+                            Math.Max(1, features.EstimatedContextTokens),
+                            _tq3LayerPacker,
+                            ctx.RequestAborted).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        GlacierDiagnostics.LogWarning($"[ClusterModelRouter] TQ3 KV disaggregation stream failed; falling back to local prefill: {ex.Message}");
+                        tq3Decision = eval with { DisaggregateToRemotePeer = false };
+                        _tq3Coordinator.RecordLocalPrefillDecision();
+                    }
+                }
+                else
+                {
+                    _tq3Coordinator.RecordDisaggregatedDecisionOnly();
+                }
+
+                // Prefer configured DecodePeerNodeId if disaggregated prefill succeeded
+                if (tq3Decision.Value.DisaggregateToRemotePeer && !string.IsNullOrWhiteSpace(tq3Cfg.DecodePeerNodeId))
+                {
+                    var decodeNode = ResolvePreferredNode(candidateList, tq3Cfg.DecodePeerNodeId);
+                    if (decodeNode is not null && !string.Equals(candidateList[0].Id, decodeNode.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var reordered = new List<ModelNodeConfig>(candidateList.Count) { decodeNode };
+                        foreach (var c in candidateList)
+                        {
+                            if (!string.Equals(c.Id, decodeNode.Id, StringComparison.OrdinalIgnoreCase))
+                                reordered.Add(c);
+                        }
+                        candidateList = reordered;
+                    }
+                }
+            }
+            else
+            {
+                _tq3Coordinator.RecordLocalPrefillDecision();
+            }
+        }
+
         string? lastError = null;
-        int maxAttempts = _config.EnableAutoFailover ? decision.Candidates.Count : 1;
+        int maxAttempts = _config.EnableAutoFailover ? candidateList.Count : 1;
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            var node = decision.Candidates[attempt];
+            var node = candidateList[attempt];
             var state = _states[node.Id];
 
             // Skip saturated nodes when another candidate can serve immediately.
@@ -252,7 +383,7 @@ public sealed class ClusterModelRouter : IDisposable
                 }
 
                 // All candidates are currently busy; wait on the top candidate.
-                node = decision.Candidates[0];
+                node = candidateList[0];
                 state = _states[node.Id];
                 try
                 {
@@ -296,6 +427,25 @@ public sealed class ClusterModelRouter : IDisposable
                 ctx.Response.Headers["X-Glacier-Node"] = node.Id;
                 ctx.Response.Headers["X-Glacier-Model"] = node.UpstreamModel;
                 ctx.Response.Headers["X-Glacier-Rule"] = decision.RuleName;
+
+                if (_saguaroCoordinator is not null)
+                {
+                    ctx.Response.Headers["X-Glacier-Saguaro-Enabled"] = "true";
+                    ctx.Response.Headers["X-Glacier-Saguaro-Fanout"] = _saguaroCoordinator.Config.FanoutBudget.ToString(CultureInfo.InvariantCulture);
+                    ctx.Response.Headers["X-Glacier-JuDi-Enabled"] = _saguaroCoordinator.Config.EnableJuDi ? "true" : "false";
+                }
+
+                if (tq3Decision.HasValue)
+                {
+                    ctx.Response.Headers["X-Glacier-Tq3-Disaggregated"] = tq3Decision.Value.DisaggregateToRemotePeer ? "true" : "false";
+                    ctx.Response.Headers["X-Glacier-Tq3-BreakEven"] = tq3Decision.Value.BreakEvenPromptTokens.ToString(CultureInfo.InvariantCulture);
+                    if (tq3Transfer.HasValue)
+                    {
+                        ctx.Response.Headers["X-Glacier-Tq3-Sequence-Id"] = tq3SeqId.ToString(CultureInfo.InvariantCulture);
+                        ctx.Response.Headers["X-Glacier-Tq3-Layers"] = tq3Transfer.Value.LayersTransferred.ToString(CultureInfo.InvariantCulture);
+                        ctx.Response.Headers["X-Glacier-Tq3-MiBps"] = tq3Transfer.Value.ThroughputMiBPerSec.ToString("F2", CultureInfo.InvariantCulture);
+                    }
+                }
 
                 if (features.Stream && status is >= 200 and < 300)
                 {
@@ -386,7 +536,9 @@ public sealed class ClusterModelRouter : IDisposable
             HealthyNodes = healthyCount,
             TotalNodes = _allNodes.Count,
             RuleCount = _config.Rules.Count,
-            Nodes = list
+            Nodes = list,
+            SaguaroSpeculation = _saguaroCoordinator?.GetStatusDto(),
+            Tq3Disaggregation = _tq3Coordinator?.GetStatusDto()
         };
     }
 
@@ -421,8 +573,23 @@ public sealed class ClusterModelRouter : IDisposable
             EstimatedContextTokens = features.EstimatedContextTokens,
             MatchedRule = decision.RuleName,
             Reason = decision.Reason,
-            Candidates = candidates
+            Candidates = candidates,
+            SaguaroSpeculationEligible = _saguaroCoordinator is not null ? !features.IsEmbeddings : null,
+            Tq3Disaggregation = (_tq3Coordinator is not null && !features.IsEmbeddings)
+                ? _tq3Coordinator.GetExplainDto(features.EstimatedContextTokens)
+                : null
         };
+    }
+
+    private static ModelNodeConfig? ResolvePreferredNode(IReadOnlyList<ModelNodeConfig> candidates, string? preferredId)
+    {
+        if (string.IsNullOrWhiteSpace(preferredId)) return null;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (string.Equals(candidates[i].Id, preferredId, StringComparison.OrdinalIgnoreCase))
+                return candidates[i];
+        }
+        return null;
     }
 
     public List<string> GetAdvertisedModelIds()
@@ -660,6 +827,7 @@ public sealed class ClusterModelRouter : IDisposable
         {
             _httpClient.Dispose();
         }
+        _saguaroCoordinator?.Dispose();
 
         foreach (var state in _states.Values)
         {
