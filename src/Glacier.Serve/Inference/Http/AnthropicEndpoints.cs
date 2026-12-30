@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Inference.Engine;
+using Glacier.Inference.Grammar;
 using Glacier.Serve.Core;
 using Glacier.Serve.Inference.Batching;
 using Glacier.Serve.Inference.Validation;
@@ -165,6 +166,23 @@ public static class AnthropicEndpoints
 
                             ToolCallValidationReport validation = ToolCallContractValidator.ValidateToolCalls(outToolCalls, declaredTools);
                             ctx.Response.Headers["X-Glacier-Tool-Valid"] = validation.IsValid ? "true" : "false";
+                            if (!validation.IsValid && req.ToolChoice.HasValue)
+                            {
+                                ctx.Response.Headers["X-Glacier-Grammar-Mismatch"] = "true";
+                                ToolCallContractValidator.RecordGrammarValidationMismatch($"Anthropic tool_use ({result.RequestId})", validation.Errors);
+                            }
+                        }
+                        else if (req.ToolChoice.HasValue &&
+                                 req.ToolChoice.Value.ValueKind == JsonValueKind.Object &&
+                                 req.ToolChoice.Value.TryGetProperty("type", out JsonElement tcType) &&
+                                 (string.Equals(tcType.GetString(), "tool", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(tcType.GetString(), "any", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            ctx.Response.Headers["X-Glacier-Tool-Valid"] = "false";
+                            ctx.Response.Headers["X-Glacier-Grammar-Mismatch"] = "true";
+                            ToolCallContractValidator.RecordGrammarValidationMismatch(
+                                $"Anthropic forced tool_choice ({result.RequestId})",
+                                ["Forced tool_choice produced zero parsed tool_use blocks."]);
                         }
                     }
 
@@ -521,6 +539,21 @@ public static class AnthropicEndpoints
                 }
                 using JsonDocument convertedDoc = JsonDocument.Parse(toolsMs.ToArray());
                 req.Tools = convertedDoc.RootElement.Clone();
+            }
+
+            if (root.TryGetProperty("tool_choice", out JsonElement tcEl))
+            {
+                req.ToolChoice = tcEl.Clone();
+            }
+
+            try
+            {
+                RequestGrammarResolver.ValidateRequestConstraints(req);
+            }
+            catch (GrammarCompilationException ex)
+            {
+                errorMessage = ex.Message;
+                return false;
             }
 
             request = req;

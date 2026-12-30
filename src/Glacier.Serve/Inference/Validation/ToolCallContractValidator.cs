@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using System.Threading;
+using Glacier.Serve.Diagnostics;
 using Glacier.Serve.Inference.Batching;
 
 namespace Glacier.Serve.Inference.Validation;
@@ -20,6 +22,32 @@ public sealed record ToolCallValidationReport(
 /// </summary>
 public static class ToolCallContractValidator
 {
+    private static long s_grammarMismatchCount;
+
+    /// <summary>
+    /// Total count of defense-in-depth alerts where grammar-constrained output failed post-hoc validation.
+    /// Any non-zero value indicates a grammar/validator contract divergence and triggers a loud alert.
+    /// </summary>
+    public static long GrammarMismatchCount => Interlocked.Read(ref s_grammarMismatchCount);
+
+    /// <summary>
+    /// Optional hook invoked whenever grammar-constrained decoding diverges from post-hoc validation.
+    /// </summary>
+    public static event Action<string, IReadOnlyList<string>>? OnGrammarValidationMismatch;
+
+    public static void ResetGrammarMismatchCount() => Interlocked.Exchange(ref s_grammarMismatchCount, 0);
+
+    /// <summary>
+    /// Records a loud defense-in-depth alert when grammar-constrained output fails post-hoc contract validation.
+    /// </summary>
+    public static void RecordGrammarValidationMismatch(string context, IReadOnlyList<string> errors)
+    {
+        Interlocked.Increment(ref s_grammarMismatchCount);
+        string joined = errors.Count > 0 ? string.Join("; ", errors) : "unknown validation failure";
+        GlacierDiagnostics.LogError($"[Glacier.Serve][GRAMMAR_MISMATCH_ALERT] {context}: {joined}");
+        OnGrammarValidationMismatch?.Invoke(context, errors);
+    }
+
     private sealed record DeclaredToolSchema(string Name, JsonElement? ParametersSchema, bool Strict);
 
     public static ToolCallValidationReport ValidateToolCalls(
