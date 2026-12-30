@@ -13,8 +13,8 @@
     <PackageVersion Include="Glacier.Agent" Version="1.12.0" />
     <PackageVersion Include="Glacier.Cluster" Version="1.6.0" />
     <PackageVersion Include="Glacier.Formats" Version="2.1.0" />
-    <PackageVersion Include="Glacier.Inference" Version="1.19.5" />
-    <PackageVersion Include="Glacier.Media" Version="1.10.0" />
+    <PackageVersion Include="Glacier.Inference" Version="1.19.6" />
+    <PackageVersion Include="Glacier.Media" Version="1.11.0" />
     <PackageVersion Include="Glacier.MemEx" Version="1.6.3" />
     <PackageVersion Include="Glacier.Polaris" Version="1.2.12" />
     <PackageVersion Include="Glacier.Rag" Version="1.6.1" />
