@@ -516,7 +516,14 @@ public sealed class OpenAiMediaService : IDisposable
                     GuidanceScale = request.CfgScale ?? 1.0f,
                     Seed = request.Seed ?? 42,
                     Upscale2x = request.Upscale ?? false,
-                    WeightPrecision = _ltx2VideoPipeline.WeightPrecision
+                    WeightPrecision = _ltx2VideoPipeline.WeightPrecision,
+                    FirstFrameRgb = firstFrame?.Rgb24,
+                    FirstFrameWidth = firstFrame?.Width ?? 0,
+                    FirstFrameHeight = firstFrame?.Height ?? 0,
+                    LastFrameRgb = lastFrame?.Rgb24,
+                    LastFrameWidth = lastFrame?.Width ?? 0,
+                    LastFrameHeight = lastFrame?.Height ?? 0,
+                    ConditioningStrength = strength
                 };
                 result = await Task.Run(
                     () => _ltx2VideoPipeline.Generate(request.Prompt, ltxOpts),
