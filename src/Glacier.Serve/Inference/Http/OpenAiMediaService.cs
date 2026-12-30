@@ -515,7 +515,8 @@ public sealed class OpenAiMediaService : IDisposable
                     NumSteps = request.Steps ?? 8,
                     GuidanceScale = request.CfgScale ?? 1.0f,
                     Seed = request.Seed ?? 42,
-                    Upscale2x = request.Upscale ?? false
+                    Upscale2x = request.Upscale ?? false,
+                    WeightPrecision = _ltx2VideoPipeline.WeightPrecision
                 };
                 result = await Task.Run(
                     () => _ltx2VideoPipeline.Generate(request.Prompt, ltxOpts),

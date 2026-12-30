@@ -12,7 +12,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Serve</PackageId>
-    <Version>1.17.0</Version>
+    <Version>1.18.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Ultra-low-latency, Native AOT web and ML/LLM inference microservices engine for .NET 10. Features PagedAttention, Continuous Iteration Batching, DynamicMicroBatcher (fixed + ragged), ModelRegistry (hot-swap, warmup, canary/shadow), TF Serving v1 &amp; KServe v2 REST/Binary/gRPC, SIMD HTTP delimiter scanning, zero-allocation Radix Tree routing, and Arrow/Polaris/Tensor streaming.</Description>
@@ -22,7 +22,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>http;web;api;vllm;ollama;kserve;tf-serving;grpc;micro-batching;model-registry;canary;paged-attention;continuous-batching;llm;inference;simd;radix-tree;arrow-ipc;storage;net10;aot;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.17.0: Wired native .NET 10 LTX-2 joint audio+video pipeline (Ltx2GenerationPipeline) and pure-C# MP4/WAV output (format=mp4, duration_sec, upscale, has_audio, audio_b64, audio_sample_rate, audio_channels, video_has_audio) into /v1/videos/generations and /v1/media/capabilities; aligned Glacier.Media 1.5.0.
+    <PackageReleaseNotes>v1.18.0: Aligned Glacier.Inference 1.19.3 (tiled FlashAttention kernels for bidirectional/cross attention) and Glacier.Media 1.8.0 (zero-Python real-weight LTX-2 Q4_K Tensor Core DiT, Q8_0 Video VAE, Q4_K Gemma 3 .gemma3q4k cache, and FlashAttention).
+v1.17.0: Wired native .NET 10 LTX-2 joint audio+video pipeline (Ltx2GenerationPipeline) and pure-C# MP4/WAV output (format=mp4, duration_sec, upscale, has_audio, audio_b64, audio_sample_rate, audio_channels, video_has_audio) into /v1/videos/generations and /v1/media/capabilities; aligned Glacier.Media 1.5.0.
 v1.16.0: Pillar 25 + Pillar 26 serving release: Wired strict zero-overhead speculative-safe grammar decoding (OpenAI response_format json_schema strict:true, strict tools, Anthropic forced tool_choice, FlashCUA RIL CFG, and ToolCallContractValidator defense-in-depth alerts) and Pillar 26 hot-swappable bounded LRU LoraAdapterBank per-request adapter_id routing with strict (base_model_sha, repo_commit_sha) binding and stale commit invalidation across OpenAI, Ollama, and Anthropic endpoints; aligned Glacier.Inference 1.19.0.
 v1.15.3: Wired Glacier.Cluster 1.6.0 live cross-PC Async Saguaro fan-out + 128B DISCO frames + opt-in JuDi delimiter-aware divergence gate + TQ3 3-bit KV disaggregated prefill-decode streaming directly into ClusterModelRouter, DistributedSpeculativeServingCoordinator, /v1/chat/completions, /api/router/status, and /api/router/explain with zero-alloc steady hot loop and strict EXACT_MATCH enforcement inside tool_call, JSON, and code fences.
 v1.15.2: NVIDIA CUDA Propagation Wave (Pure-C# Stack): Added per-slot BlockTable upload dirty-tracking cache in CudaPagedTransformerRunner (eliminating 15/16 redundant H2D block-table copies during single-token decode), wired MoDES Top-P expert skipping (modesTopP), opt-in MoE-Spec verify-only budgeting (moeSpecBudget + VerifyPagedBatch), and FR-Spec MTP draft vocabulary shortlists (mtpShortlistRows) through CudaPagedTransformerRunner and ContinuousBatchEngine; surfaced paged_decode_graph_launches, modes_top_p, moe_spec_budget, and mtp_shortlist_rows on /health and /metrics; aligned Glacier.Inference 1.18.3 (Paged Decode CUDA Graphs for dense &amp; zero-sync full-GPU MoE + zero-barrier warp-register TQ3 decode).
