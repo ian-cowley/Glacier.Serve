@@ -20,6 +20,7 @@ using Glacier.Media.Audio;
 using Glacier.Media.Audio.Kitten;
 using Glacier.Media.Image;
 using Glacier.Media.Video;
+using Glacier.Media.Video.Ltx2;
 using Glacier.Serve.Inference.Http;
 using Glacier.Serve.Serialization;
 using Glacier.Serve.Server;
@@ -864,6 +865,78 @@ public sealed class OpenAiMediaEndpointsTests
             dir = dir.Parent;
         }
         return null;
+    }
+
+    [Fact]
+    public async Task VideosGenerations_Ltx2Pipeline_ReturnsMp4AndSynchronizedAudioWav()
+    {
+        var tinyCfg = Ltx2ModelConfig.CreateTinyForTest(numLayers: 1);
+        using var ltx2 = Ltx2GenerationPipeline.CreateSyntheticForTest(tinyCfg, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        using var service = new OpenAiMediaService(new OpenAiMediaServiceOptions
+        {
+            Ltx2VideoPipeline = ltx2,
+            OwnsLtx2VideoPipeline = false,
+            VideoModelId = "ltx-2"
+        });
+
+        int port = GetAvailablePort();
+        using var app = GlacierServeApp.CreateBuilder().UseHost("127.0.0.1").UsePort(port).Build();
+        app.MapOpenAiMediaEndpoints(service);
+        await app.StartAsync();
+
+        using HttpClient client = CreateDirectHttpClient(port);
+
+        // Verify /v1/media/capabilities reports video_loaded + video_has_audio
+        using HttpResponseMessage capsResp = await client.GetAsync("/v1/media/capabilities");
+        Assert.Equal(HttpStatusCode.OK, capsResp.StatusCode);
+        MediaCapabilitiesResponse? caps = JsonSerializer.Deserialize(
+            await capsResp.Content.ReadAsStringAsync(),
+            ServeJsonContext.Default.MediaCapabilitiesResponse);
+        Assert.NotNull(caps);
+        Assert.True(caps.Engines.VideoLoaded);
+        Assert.Equal("ltx-2", caps.Engines.VideoModel);
+        Assert.True(caps.Engines.VideoHasAudio);
+
+        // Verify POST /v1/videos/generations returns MP4 ('ftyp') + synchronized 24 kHz stereo WAV
+        var req = new OpenAiVideoGenerationRequest
+        {
+            Model = "ltx-2",
+            Prompt = "glacier server corridor with cyan status LEDs",
+            Width = 64,
+            Height = 64,
+            DurationSec = 0.5f,
+            Fps = 24,
+            Steps = 2,
+            Seed = 42,
+            Upscale = true,
+            Format = "mp4"
+        };
+        using HttpResponseMessage vidResp = await PostJsonAsync(client, "/v1/videos/generations", req, ServeJsonContext.Default.OpenAiVideoGenerationRequest);
+        Assert.Equal(HttpStatusCode.OK, vidResp.StatusCode);
+
+        OpenAiVideoGenerationResponse? dto = JsonSerializer.Deserialize(
+            await vidResp.Content.ReadAsStringAsync(),
+            ServeJsonContext.Default.OpenAiVideoGenerationResponse);
+        Assert.NotNull(dto);
+        Assert.Equal("mp4", dto.Format);
+        Assert.Equal("video/mp4", dto.MimeType);
+        Assert.Equal(128, dto.Width);
+        Assert.Equal(128, dto.Height);
+        byte[] mp4Bytes = Convert.FromBase64String(dto.B64Json);
+        Assert.True(mp4Bytes.Length > 100);
+        Assert.Equal((byte)'f', mp4Bytes[4]);
+        Assert.Equal((byte)'t', mp4Bytes[5]);
+        Assert.Equal((byte)'y', mp4Bytes[6]);
+        Assert.Equal((byte)'p', mp4Bytes[7]);
+
+        Assert.True(dto.HasAudio);
+        Assert.Equal(24000, dto.AudioSampleRate);
+        Assert.Equal(2, dto.AudioChannels);
+        Assert.False(string.IsNullOrEmpty(dto.AudioB64));
+        byte[] wavBytes = Convert.FromBase64String(dto.AudioB64!);
+        Assert.True(wavBytes.Length > 1000);
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(wavBytes, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(wavBytes, 8, 4));
     }
 
     private static string? FindEmbeddingGemmaFile(string fileName)

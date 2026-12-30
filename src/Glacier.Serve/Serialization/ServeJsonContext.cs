@@ -495,6 +495,8 @@ public sealed class OpenAiVideoGenerationRequest
     [JsonPropertyName("first_frame_b64")] public string? FirstFrameB64 { get; set; }
     [JsonPropertyName("last_frame_b64")] public string? LastFrameB64 { get; set; }
     [JsonPropertyName("strength")] public float? Strength { get; set; }
+    [JsonPropertyName("duration_sec")] public float? DurationSec { get; set; }
+    [JsonPropertyName("upscale")] public bool? Upscale { get; set; }
     [JsonPropertyName("response_format")] public string? ResponseFormat { get; set; }
 }
 
@@ -509,6 +511,10 @@ public sealed class OpenAiVideoGenerationResponse
     [JsonPropertyName("fps")] public int Fps { get; set; }
     [JsonPropertyName("elapsed_ms")] public long ElapsedMs { get; set; }
     [JsonPropertyName("b64_json")] public string B64Json { get; set; } = string.Empty;
+    [JsonPropertyName("has_audio")] public bool? HasAudio { get; set; }
+    [JsonPropertyName("audio_b64")] public string? AudioB64 { get; set; }
+    [JsonPropertyName("audio_sample_rate")] public int? AudioSampleRate { get; set; }
+    [JsonPropertyName("audio_channels")] public int? AudioChannels { get; set; }
 }
 
 public sealed class OpenAiEmbeddingRequest
@@ -592,6 +598,7 @@ public sealed class MediaLoadedEnginesDto
     [JsonPropertyName("video_loaded")] public bool VideoLoaded { get; set; }
     [JsonPropertyName("video_model")] public string? VideoModel { get; set; }
     [JsonPropertyName("video_backend")] public string? VideoBackend { get; set; }
+    [JsonPropertyName("video_has_audio")] public bool? VideoHasAudio { get; set; }
 
     [JsonPropertyName("embeddings_loaded")] public bool EmbeddingsLoaded { get; set; }
     [JsonPropertyName("embeddings_model")] public string? EmbeddingsModel { get; set; }
