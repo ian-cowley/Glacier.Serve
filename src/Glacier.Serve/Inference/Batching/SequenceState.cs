@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Glacier.Inference.Engine;
+using Glacier.Inference.Grammar;
 using Glacier.Inference.Model;
 using Glacier.Inference.Sampling;
 using Glacier.Serve.Inference.PagedAttention;
@@ -54,6 +55,10 @@ public sealed class SequenceState
     internal Eagle3DraftProvider? Eagle3Drafter { get; set; }
     internal bool[]? ClaspActiveLayerMask { get; set; }
     internal int ClaspRoundsSinceRefresh { get; set; }
+
+    internal IGrammarConstraint? GrammarConstraint { get; set; }
+    internal GrammarStateHandle GrammarState { get; set; } = GrammarStateHandle.Invalid;
+    public bool HasGrammarConstraint => GrammarConstraint != null;
 
     private ReasoningBudgetTracker _thinkTracker;
     private int _unbudgetedScannedTextLen;

@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
+using Glacier.Inference.Grammar;
 using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
 using Glacier.Inference.Sampling;
@@ -21,6 +22,7 @@ using Glacier.Inference.Tokenizer;
 using Glacier.Serve.Daemons;
 using Glacier.Serve.Diagnostics;
 using Glacier.Serve.Inference.PagedAttention;
+using Glacier.Serve.Inference.Validation;
 using Glacier.Tune.Sleep;
 
 namespace Glacier.Serve.Inference.Batching;
@@ -741,6 +743,9 @@ public sealed class ContinuousBatchEngine : IDisposable
                 nameof(request));
         }
 
+        // Fail fast on unsupported JSON Schema keywords / depth > 16 before allocating KV pages
+        RequestGrammarResolver.ValidateRequestConstraints(request);
+
         bool? effectiveEnableThinking = ResolveEffectiveEnableThinking(request.EffectiveEnableThinking, effortMode);
 
         int configuredBudget = (!request.HasExplicitReasoningBudget && effortMode == ServeReasoningEffortMode.Draft && effectiveEnableThinking != false)
@@ -874,6 +879,19 @@ public sealed class ContinuousBatchEngine : IDisposable
                 promptTokens,
                 promptText,
                 isGemmaChannel);
+
+            IGrammarConstraint? compiledGrammar = RequestGrammarResolver.TryCompileForRequest(
+                request,
+                _tokenizer,
+                promptStartsInThink: state.IsInReasoningBlock,
+                isGemmaChannel: isGemmaChannel,
+                thinkStartTokenId: state.SamplingOptions.ThinkTokenId,
+                thinkEndTokenId: state.SamplingOptions.EndThinkTokenId);
+            if (compiledGrammar != null)
+            {
+                state.GrammarConstraint = compiledGrammar;
+                state.GrammarState = compiledGrammar.InitialState;
+            }
 
             Interlocked.Increment(ref _waitingCount);
             _sleepDaemon?.RecordActivity();
@@ -1396,6 +1414,21 @@ public sealed class ContinuousBatchEngine : IDisposable
                     continue;
                 }
 
+                if (draftedCount > 0 && seq.GrammarConstraint != null && seq.GrammarState.IsValid)
+                {
+                    // Speculative-safe draft-time grammar pruning: invalid branches never enter target verification
+                    GrammarStateHandle gCur = seq.GrammarState;
+                    int legalDrafts = 0;
+                    for (int d = 0; d < draftedCount; d++)
+                    {
+                        if (!seq.GrammarConstraint.TryAdvance(gCur, draftScratch[d], out GrammarStateHandle gNext))
+                            break;
+                        gCur = gNext;
+                        legalDrafts++;
+                    }
+                    draftedCount = legalDrafts;
+                }
+
                 if (draftedCount <= 0)
                 {
                     Interlocked.Increment(ref _speculativeSerialFallbackRounds);
@@ -1617,14 +1650,17 @@ public sealed class ContinuousBatchEngine : IDisposable
 
         seq.SamplingOptions.EnableReasoningLoopGuard = false;
         ApplySleepExpansionResidual(seqLogits);
+        ReadOnlySpan<uint> grammarMask = (seq.GrammarConstraint != null && seq.GrammarState.IsValid)
+            ? seq.GrammarConstraint.GetPrecomputedMaskSpan(seq.GrammarState)
+            : ReadOnlySpan<uint>.Empty;
         try
         {
             if (isGreedy)
             {
-                return activeSampler.Sample(seqLogits, seq.SamplingOptions, penaltyWindow);
+                return activeSampler.Sample(seqLogits, seq.SamplingOptions, penaltyWindow, grammarMask);
             }
 
-            Sampler.ComputeFilteredDistribution(seqLogits, seq.SamplingOptions, penaltyWindow, targetProbs);
+            Sampler.ComputeFilteredDistribution(seqLogits, seq.SamplingOptions, penaltyWindow, targetProbs, grammarMask);
             return 0;
         }
         finally
@@ -1831,6 +1867,11 @@ public sealed class ContinuousBatchEngine : IDisposable
         {
             seq.LastToken = forcedToken;
             seq.GeneratedTokens.Add(forcedToken);
+            if (seq.GrammarConstraint != null && seq.GrammarState.IsValid &&
+                seq.GrammarConstraint.TryAdvance(seq.GrammarState, forcedToken, out GrammarStateHandle afterForced))
+            {
+                seq.GrammarState = afterForced;
+            }
             Interlocked.Increment(ref _totalTokensGenerated);
             DecodeTokenBytesIntoBuilder(seq, forcedToken);
 
@@ -1885,6 +1926,11 @@ public sealed class ContinuousBatchEngine : IDisposable
         // 3. Record valid non-EOS token
         seq.LastToken = nextToken;
         seq.GeneratedTokens.Add(nextToken);
+        if (seq.GrammarConstraint != null && seq.GrammarState.IsValid &&
+            seq.GrammarConstraint.TryAdvance(seq.GrammarState, nextToken, out GrammarStateHandle afterTok))
+        {
+            seq.GrammarState = afterTok;
+        }
         Interlocked.Increment(ref _totalTokensGenerated);
 
         // 4. Incremental stateful UTF-8 decoding (prevents U+FFFD on split multi-byte BPE tokens)
@@ -2314,6 +2360,12 @@ public sealed class ContinuousBatchEngine : IDisposable
             _eagle3Pool.Push(seq.Eagle3Drafter);
             seq.Eagle3Drafter = null;
         }
+        if (seq.GrammarConstraint != null)
+        {
+            seq.GrammarConstraint.Dispose();
+            seq.GrammarConstraint = null;
+        }
+        seq.GrammarState = GrammarStateHandle.Invalid;
         seq.ClaspActiveLayerMask = null;
         seq.ClaspRoundsSinceRefresh = 0;
         if (seq.HiddenStateHistory != null)

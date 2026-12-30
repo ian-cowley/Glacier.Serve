@@ -202,6 +202,11 @@ public static class OpenAiEndpoints
 
                             ToolCallValidationReport toolReport = ToolCallContractValidator.ValidateToolCalls(outToolCalls, req.Tools);
                             ctx.Response.Headers["X-Glacier-Tool-Valid"] = toolReport.IsValid ? "true" : "false";
+                            if (!toolReport.IsValid && state.HasGrammarConstraint)
+                            {
+                                ctx.Response.Headers["X-Glacier-Grammar-Mismatch"] = "true";
+                                ToolCallContractValidator.RecordGrammarValidationMismatch($"OpenAI tool_calls ({state.RequestId})", toolReport.Errors);
+                            }
                         }
                     }
 
@@ -209,6 +214,11 @@ public static class OpenAiEndpoints
                     {
                         ToolCallValidationReport schemaReport = ToolCallContractValidator.ValidateResponseFormat(outContent, req.ResponseFormat);
                         ctx.Response.Headers["X-Glacier-Schema-Valid"] = schemaReport.IsValid ? "true" : "false";
+                        if (!schemaReport.IsValid && state.HasGrammarConstraint)
+                        {
+                            ctx.Response.Headers["X-Glacier-Grammar-Mismatch"] = "true";
+                            ToolCallContractValidator.RecordGrammarValidationMismatch($"OpenAI response_format ({state.RequestId})", schemaReport.Errors);
+                        }
                         if (schemaReport.IsValid && !string.IsNullOrEmpty(schemaReport.ExtractedJson))
                         {
                             outContent = schemaReport.ExtractedJson;
