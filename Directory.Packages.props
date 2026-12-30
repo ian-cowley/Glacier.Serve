@@ -16,7 +16,7 @@
     <PackageVersion Include="Glacier.Inference" Version="1.18.3" />
     <PackageVersion Include="Glacier.Media" Version="1.4.0" />
     <PackageVersion Include="Glacier.MemEx" Version="1.6.3" />
-    <PackageVersion Include="Glacier.Polaris" Version="1.2.11" />
+    <PackageVersion Include="Glacier.Polaris" Version="1.2.12" />
     <PackageVersion Include="Glacier.Rag" Version="1.6.1" />
     <PackageVersion Include="Glacier.Tensor" Version="2.1.0" />
     <PackageVersion Include="Glacier.Tune" Version="1.15.0" />
