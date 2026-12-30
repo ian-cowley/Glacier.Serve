@@ -382,6 +382,12 @@ public static class AnthropicEndpoints
 
             if (root.TryGetProperty("model", out JsonElement modelEl) && modelEl.ValueKind == JsonValueKind.String)
                 req.Model = modelEl.GetString() ?? string.Empty;
+            if (root.TryGetProperty("adapter_id", out JsonElement adapterIdEl) && adapterIdEl.ValueKind == JsonValueKind.String)
+                req.AdapterId = adapterIdEl.GetString();
+            if (root.TryGetProperty("repo_commit_sha", out JsonElement commitShaEl) && commitShaEl.ValueKind == JsonValueKind.String)
+                req.RepoCommitSha = commitShaEl.GetString();
+            if (root.TryGetProperty("lora", out JsonElement loraEl) && loraEl.ValueKind == JsonValueKind.String)
+                req.Lora = loraEl.GetString();
 
             if (root.TryGetProperty("temperature", out JsonElement tempEl) && tempEl.TryGetSingle(out float temp))
                 req.Temperature = temp;
