@@ -178,6 +178,75 @@ public sealed class Pillar25ServeGrammarParityTests
     }
 
     [Fact]
+    public void StrictTools_AutoToolChoice_ArmsOnOpenTagAndAcceptsClosingToolCallTag()
+    {
+        var (vocab, map, eosId) = BuildTestVocab();
+        using var toolsDoc = JsonDocument.Parse("""
+            [
+              {
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "strict": true,
+                  "parameters": {
+                    "type": "object",
+                    "required": ["city"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "city": { "type": "string", "minLength": 2 }
+                    }
+                  }
+                }
+              }
+            ]
+            """);
+        using var tcDoc = JsonDocument.Parse(""" "auto" """);
+
+        var req = new InferenceRequest
+        {
+            Tools = toolsDoc.RootElement.Clone(),
+            ToolChoice = tcDoc.RootElement.Clone(),
+            EnableThinking = false
+        };
+
+        using var grammar = RequestGrammarResolver.TryCompileForRequest(req, vocab, promptStartsInThink: false, isGemmaChannel: false, cache: new GrammarCache());
+        Assert.NotNull(grammar);
+
+        // 1. Starts dormant during free-form prose until <tool_call>
+        var state = grammar!.InitialState;
+        Assert.True(grammar.IsDormant(state));
+        Assert.True(grammar.IsTokenAllowed(state, map["L"]));
+        Assert.True(grammar.TryAdvance(state, map["L"], out state));
+        Assert.True(grammar.IsDormant(state));
+
+        // 2. Emitting <tool_call> immediately arms the strict tool-call JSON body + closing </tool_call>
+        Assert.True(grammar.TryAdvance(state, map["<tool_call>"], out state));
+        Assert.False(grammar.IsDormant(state));
+        Assert.False(grammar.IsTokenAllowed(state, map["L"]));
+        Assert.True(grammar.IsTokenAllowed(state, map["{"]));
+
+        string[] bodyTokens =
+        [
+            "{", "\"", "name", "\": ", "\"", "get_weather", "\"", ", ",
+            "\"", "arguments", "\": ", "{", "\"", "city", "\": ", "\"", "London", "\"", "}", "}"
+        ];
+        foreach (string piece in bodyTokens)
+        {
+            Assert.True(grammar.IsTokenAllowed(state, map[piece]), $"Expected '{piece}' to be allowed in tool_call body.");
+            Assert.True(grammar.TryAdvance(state, map[piece], out state));
+        }
+
+        // Before </tool_call>, EOS is disallowed and closing </tool_call> MUST be allowed!
+        Assert.False(grammar.IsAccepting(state));
+        Assert.False(grammar.IsTokenAllowed(state, eosId));
+        Assert.True(grammar.IsTokenAllowed(state, map["</tool_call>"]));
+
+        Assert.True(grammar.TryAdvance(state, map["</tool_call>"], out state));
+        Assert.True(grammar.IsAccepting(state));
+        Assert.True(grammar.IsTokenAllowed(state, eosId));
+    }
+
+    [Fact]
     public async Task AnthropicEndpoints_ForcedToolChoiceAndUnsupportedKeywordRejection_AndMismatchAlert()
     {
         ToolCallContractValidator.ResetGrammarMismatchCount();

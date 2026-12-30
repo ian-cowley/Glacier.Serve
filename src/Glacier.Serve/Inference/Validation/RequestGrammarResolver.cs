@@ -182,7 +182,7 @@ public static class RequestGrammarResolver
                     string contractJson = BuildToolContractJson(
                         request.Tools.Value,
                         request.ToolChoice,
-                        envelope: forced ? "qwen_xml" : "raw_json");
+                        envelope: forced ? "qwen_xml" : "qwen_xml_body");
 
                     var opts = new GrammarCompileOptions
                     {
