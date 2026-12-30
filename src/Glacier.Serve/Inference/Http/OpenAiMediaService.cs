@@ -16,6 +16,7 @@ using Glacier.Media.Audio;
 using Glacier.Media.Image;
 using Glacier.Media.Image.Gguf;
 using Glacier.Media.Video;
+using Glacier.Media.Video.Ltx2;
 using Glacier.Serve.Serialization;
 using OpenAiSpeechRequest = Glacier.Serve.Serialization.OpenAiSpeechRequest;
 
@@ -59,6 +60,8 @@ public sealed class OpenAiMediaServiceOptions
 
     public VideoGenerationPipeline? VideoPipeline { get; init; }
     public bool OwnsVideoPipeline { get; init; } = true;
+    public Ltx2GenerationPipeline? Ltx2VideoPipeline { get; init; }
+    public bool OwnsLtx2VideoPipeline { get; init; } = true;
     public string VideoModelId { get; init; } = "wan-2.1";
     public Func<OpenAiVideoGenerationRequest, CancellationToken, Task<VideoGenerationResult>>? CustomVideoGenerator { get; init; }
 
@@ -96,6 +99,8 @@ public sealed class OpenAiMediaService : IDisposable
 
     private readonly VideoGenerationPipeline? _videoPipeline;
     private readonly bool _ownsVideoPipeline;
+    private readonly Ltx2GenerationPipeline? _ltx2VideoPipeline;
+    private readonly bool _ownsLtx2VideoPipeline;
     private readonly string _videoModelId;
     private readonly Func<OpenAiVideoGenerationRequest, CancellationToken, Task<VideoGenerationResult>>? _customVideoGenerator;
 
@@ -132,7 +137,11 @@ public sealed class OpenAiMediaService : IDisposable
 
         _videoPipeline = options.VideoPipeline;
         _ownsVideoPipeline = options.OwnsVideoPipeline;
-        _videoModelId = string.IsNullOrWhiteSpace(options.VideoModelId) ? "wan-2.1" : options.VideoModelId.Trim();
+        _ltx2VideoPipeline = options.Ltx2VideoPipeline;
+        _ownsLtx2VideoPipeline = options.OwnsLtx2VideoPipeline;
+        _videoModelId = string.IsNullOrWhiteSpace(options.VideoModelId)
+            ? (_ltx2VideoPipeline != null ? "ltx-2" : "wan-2.1")
+            : options.VideoModelId.Trim();
         _customVideoGenerator = options.CustomVideoGenerator;
 
         _embeddingModel = options.EmbeddingModel;
@@ -146,7 +155,7 @@ public sealed class OpenAiMediaService : IDisposable
     public bool HasTts => _synthesizer != null;
     public bool HasStt => _recognizer != null;
     public bool HasImage => _customImageGenerator != null || _imagePipeline != null;
-    public bool HasVideo => _customVideoGenerator != null || _videoPipeline != null;
+    public bool HasVideo => _customVideoGenerator != null || _ltx2VideoPipeline != null || _videoPipeline != null;
     public bool HasEmbeddings => _embeddingModel != null;
     public MediaDevicePreference PreferredDevice => _preferredDevice;
 
@@ -456,11 +465,11 @@ public sealed class OpenAiMediaService : IDisposable
             throw new ArgumentOutOfRangeException(nameof(request), strength, "strength must be finite and in [0.0, 1.0].");
 
         string format = string.IsNullOrWhiteSpace(request.Format)
-            ? "apng"
+            ? (_ltx2VideoPipeline != null ? "mp4" : "apng")
             : request.Format.Trim().ToLowerInvariant();
-        if (format is not ("gif" or "apng" or "avi" or "y4m"))
+        if (format is not ("gif" or "apng" or "avi" or "y4m" or "mp4"))
             throw new ArgumentException(
-                $"Unsupported video format '{request.Format}'. Supported: 'gif', 'apng', 'avi', 'y4m'.",
+                $"Unsupported video format '{request.Format}'. Supported: 'gif', 'apng', 'avi', 'y4m', 'mp4'.",
                 nameof(request));
 
         string respFmt = string.IsNullOrWhiteSpace(request.ResponseFormat)
@@ -491,6 +500,26 @@ public sealed class OpenAiMediaService : IDisposable
             if (_customVideoGenerator != null)
             {
                 result = await _customVideoGenerator(request, cancellationToken).ConfigureAwait(false);
+            }
+            else if (_ltx2VideoPipeline != null)
+            {
+                float durationSec = request.DurationSec is > 0f
+                    ? request.DurationSec.Value
+                    : (numFrames / (float)Math.Max(1, fps));
+                var ltxOpts = new Ltx2GenerationOptions
+                {
+                    Width = width,
+                    Height = height,
+                    DurationSec = durationSec,
+                    Fps = fps,
+                    NumSteps = request.Steps ?? 8,
+                    GuidanceScale = request.CfgScale ?? 1.0f,
+                    Seed = request.Seed ?? 42,
+                    Upscale2x = request.Upscale ?? false
+                };
+                result = await Task.Run(
+                    () => _ltx2VideoPipeline.Generate(request.Prompt, ltxOpts),
+                    cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -537,6 +566,14 @@ public sealed class OpenAiMediaService : IDisposable
             return new MediaBinaryResponse(encodedBytes, mimeType);
         }
 
+        string? audioB64 = null;
+        if (result.HasAudio)
+        {
+            using var wavMs = new MemoryStream(checked(result.AudioSamples!.Length * sizeof(short) + WavWriter.HeaderSize));
+            WavWriter.WritePcm16(wavMs, result.AudioSamples, result.AudioSampleRate, (short)result.AudioChannels);
+            audioB64 = Convert.ToBase64String(wavMs.ToArray());
+        }
+
         var dto = new OpenAiVideoGenerationResponse
         {
             Created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
@@ -547,7 +584,11 @@ public sealed class OpenAiMediaService : IDisposable
             NumFrames = result.NumFrames,
             Fps = result.Fps,
             ElapsedMs = result.ElapsedMilliseconds,
-            B64Json = Convert.ToBase64String(encodedBytes)
+            B64Json = Convert.ToBase64String(encodedBytes),
+            HasAudio = result.HasAudio ? true : null,
+            AudioB64 = audioB64,
+            AudioSampleRate = result.HasAudio ? result.AudioSampleRate : null,
+            AudioChannels = result.HasAudio ? result.AudioChannels : null
         };
 
         return new MediaBinaryResponse(
@@ -700,7 +741,10 @@ public sealed class OpenAiMediaService : IDisposable
 
                 VideoLoaded = HasVideo,
                 VideoModel = HasVideo ? _videoModelId : null,
-                VideoBackend = _videoPipeline != null ? _videoPipeline.ActiveBackend : (_customVideoGenerator != null ? "CustomProvider" : null),
+                VideoBackend = _ltx2VideoPipeline != null
+                    ? _ltx2VideoPipeline.ActiveBackend
+                    : (_videoPipeline != null ? _videoPipeline.ActiveBackend : (_customVideoGenerator != null ? "CustomProvider" : null)),
+                VideoHasAudio = _ltx2VideoPipeline != null ? true : null,
 
                 EmbeddingsLoaded = _embeddingModel != null,
                 EmbeddingsModel = _embeddingModel != null ? _embeddingModelId : null,
@@ -909,6 +953,9 @@ public sealed class OpenAiMediaService : IDisposable
     {
         switch (format)
         {
+            case "mp4":
+                return (Mp4Muxer.EncodeMjpegMp4(result.Frames, result.Width, result.Height, result.Fps), "video/mp4");
+
             case "gif":
                 return (GifWriter.EncodeGif(result.Frames, result.Width, result.Height, result.Fps, GifEncodingOptions.HighCompression), "image/gif");
 
@@ -1241,6 +1288,7 @@ public sealed class OpenAiMediaService : IDisposable
         if (_ownsRecognizer) _recognizer?.Dispose();
         if (_ownsImagePipeline) _imagePipeline?.Dispose();
         if (_ownsVideoPipeline) _videoPipeline?.Dispose();
+        if (_ownsLtx2VideoPipeline) _ltx2VideoPipeline?.Dispose();
         if (_ownsEmbeddingModel) _embeddingModel?.Dispose();
 
         _ttsLock.Dispose();
