@@ -65,12 +65,13 @@ public sealed class Pillar26AdapterRoutingTests
             {
                 using var http = M4aTestHelpers.CreateHttpClient(port);
 
-                // 1. Valid adapter_id routing with matching repo_commit_sha
-                using (var okResp = await http.PostAsync("/v1/chat/completions", JsonBody("""{"model":"gemma4-e4b","adapter_id":"repo-a","repo_commit_sha":"commit-a1","messages":[{"role":"user","content":"h"}],"max_tokens":2,"temperature":0}""")))
+                // 1. Valid adapter_id routing with matching repo_commit_sha (including surrounding whitespace)
+                using (var okResp = await http.PostAsync("/v1/chat/completions", JsonBody("""{"model":"gemma4-e4b","adapter_id":"repo-a","repo_commit_sha":"  commit-a1  ","messages":[{"role":"user","content":"h"}],"max_tokens":2,"temperature":0}""")))
                 {
                     Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
                 }
                 Assert.True(engine.GetLoraAdapterBankStats().LastSwapMs < LoraAdapterBank.SwapLatencyGateMs);
+                Assert.Equal(0, engine.GetLoraAdapterBankStats().StaleInvalidationCount);
 
                 // 2. Hot-swap to repo-b via adapter_id
                 using (var swapResp = await http.PostAsync("/v1/completions", JsonBody("""{"model":"gemma4-e4b","adapter_id":"repo-b","prompt":"h","max_tokens":2,"temperature":0}""")))

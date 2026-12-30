@@ -730,7 +730,9 @@ public sealed class ContinuousBatchEngine : IDisposable
         if (selectedName == null)
             return (null, null);
 
-        ReadOnlySpan<char> expectedCommit = request.RepoCommitSha is { Length: > 0 } c ? c.AsSpan() : default;
+        ReadOnlySpan<char> expectedCommit = request.RepoCommitSha is { } rawCommit
+            ? rawCommit.AsSpan().Trim()
+            : default;
         if (!_loraBank.TryGet(selectedName.AsSpan(), out var weights, out ulong instanceId, out bool wasStale, expectedCommit))
         {
             if (wasStale)
