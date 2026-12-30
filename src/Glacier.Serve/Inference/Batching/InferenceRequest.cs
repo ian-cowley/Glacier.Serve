@@ -349,6 +349,12 @@ public sealed class InferenceRequest
     [JsonPropertyName("lora")]
     public string? Lora { get; set; }
 
+    [JsonPropertyName("adapter_id")]
+    public string? AdapterId { get; set; }
+
+    [JsonPropertyName("repo_commit_sha")]
+    public string? RepoCommitSha { get; set; }
+
     [JsonPropertyName("options")]
     public OllamaOptions? Options { get; set; }
 

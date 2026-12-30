@@ -84,7 +84,8 @@ public sealed class ContinuousBatchEngine : IDisposable
     private readonly ConcurrentStack<float[]> _hiddenHistoryPool = new();
 
     private sealed record LoadedLoraEntry(LoraAdapterWeights Weights, ulong InstanceId, string SourcePath);
-    private readonly ConcurrentDictionary<string, LoadedLoraEntry> _loraAdapters = new(StringComparer.Ordinal);
+    private volatile LoraAdapterBank _loraBank = new(LoraAdapterBank.DefaultCapacity);
+    private readonly ConcurrentDictionary<string, string> _loraSourcePaths = new(StringComparer.Ordinal);
     private long _loraInstanceEpoch;
 
     private readonly Channel<SequenceState> _waitingQueue;
@@ -541,9 +542,32 @@ public sealed class ContinuousBatchEngine : IDisposable
     }
 
     /// <summary>
+    /// Configures the bounded LRU <see cref="LoraAdapterBank"/> capacity, base model SHA-256 binding,
+    /// and optional total byte budget. Re-binding to a new base model SHA clears incompatible entries.
+    /// </summary>
+    public void ConfigureLoraAdapterBank(int capacity, string baseModelSha256 = "", long maxTotalBytes = 0)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        _loraBank = new LoraAdapterBank(capacity, baseModelSha256, maxTotalBytes);
+        _loraSourcePaths.Clear();
+    }
+
+    /// <summary>
+    /// Returns telemetry for the bounded LRU <see cref="LoraAdapterBank"/> (swap latency, hits, evictions, stale invalidations).
+    /// </summary>
+    public LoraAdapterBankStats GetLoraAdapterBankStats() => _loraBank.GetStats();
+
+    /// <summary>
     /// Hot-loads or atomically replaces a <c>0x41524F4C</c> LoRA adapter without reloading the base model.
     /// </summary>
     public void LoadLoraAdapter(string name, string path)
+        => LoadLoraAdapter(name, path, baseModelSha256: "", repoCommitSha: "");
+
+    /// <summary>
+    /// Hot-loads or atomically replaces a <c>0x41524F4C</c> LoRA adapter bound strictly to
+    /// <c>(baseModelSha256, repoCommitSha)</c> inside the bounded LRU <see cref="LoraAdapterBank"/>.
+    /// </summary>
+    public void LoadLoraAdapter(string name, string path, string baseModelSha256, string repoCommitSha)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -560,8 +584,19 @@ public sealed class ContinuousBatchEngine : IDisposable
         var weights = LoraAdapterWeights.Load(resolvedPath);
         ValidateLoraDimensions(weights);
 
-        ulong instanceId = (ulong)Interlocked.Increment(ref _loraInstanceEpoch);
-        _loraAdapters[trimmedName] = new LoadedLoraEntry(weights, instanceId, resolvedPath);
+        _ = Interlocked.Increment(ref _loraInstanceEpoch);
+        _loraBank.Register(trimmedName, weights, baseModelSha256, repoCommitSha, "disk", out _);
+        _loraSourcePaths[trimmedName] = resolvedPath;
+    }
+
+    /// <summary>
+    /// Invalidates a cached adapter if its bound <c>repo_commit_sha</c> differs from <paramref name="currentRepoCommitSha"/>.
+    /// </summary>
+    public bool InvalidateStaleLoraAdapter(string name, string currentRepoCommitSha)
+    {
+        bool removed = _loraBank.InvalidateIfCommitChanged(name, currentRepoCommitSha);
+        if (removed) _loraSourcePaths.TryRemove(name.Trim(), out _);
+        return removed;
     }
 
     /// <summary>
@@ -572,7 +607,9 @@ public sealed class ContinuousBatchEngine : IDisposable
         if (string.IsNullOrWhiteSpace(name))
             return false;
 
-        return _loraAdapters.TryRemove(name.Trim(), out _);
+        string trimmed = name.Trim();
+        _loraSourcePaths.TryRemove(trimmed, out _);
+        return _loraBank.Evict(trimmed);
     }
 
     /// <summary>
@@ -580,9 +617,7 @@ public sealed class ContinuousBatchEngine : IDisposable
     /// </summary>
     public IReadOnlyList<string> GetLoadedLoraAdapters()
     {
-        var keys = new List<string>(_loraAdapters.Keys);
-        keys.Sort(StringComparer.Ordinal);
-        return keys.ToArray();
+        return _loraBank.GetLoadedAdapterIds();
     }
 
     private void ValidateLoraDimensions(LoraAdapterWeights weights)
@@ -643,6 +678,14 @@ public sealed class ContinuousBatchEngine : IDisposable
             explicitLora = request.Lora.Trim();
         }
 
+        string? explicitAdapterId = null;
+        if (request.AdapterId != null)
+        {
+            if (string.IsNullOrWhiteSpace(request.AdapterId) || request.AdapterId.Contains(':', StringComparison.Ordinal))
+                throw new ArgumentException("Field 'adapter_id' must be non-empty and cannot contain ':'.", nameof(request));
+            explicitAdapterId = request.AdapterId.Trim();
+        }
+
         string? modelLora = null;
         string rawModel = request.Model?.Trim() ?? string.Empty;
         if (!string.IsNullOrEmpty(rawModel))
@@ -675,13 +718,34 @@ public sealed class ContinuousBatchEngine : IDisposable
         }
 
         string? selectedName = modelLora ?? explicitLora;
+        if (selectedName != null && explicitAdapterId != null &&
+            !string.Equals(selectedName, explicitAdapterId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"Conflicting adapter selection between '{selectedName}' and adapter_id '{explicitAdapterId}'.",
+                nameof(request));
+        }
+
+        selectedName ??= explicitAdapterId;
         if (selectedName == null)
             return (null, null);
 
-        if (!_loraAdapters.TryGetValue(selectedName, out var entry))
+        ReadOnlySpan<char> expectedCommit = request.RepoCommitSha is { } rawCommit
+            ? rawCommit.AsSpan().Trim()
+            : default;
+        if (!_loraBank.TryGet(selectedName.AsSpan(), out var weights, out ulong instanceId, out bool wasStale, expectedCommit))
+        {
+            if (wasStale)
+            {
+                _loraSourcePaths.TryRemove(selectedName, out _);
+                throw new KeyNotFoundException($"Stale LoRA adapter '{selectedName}' was invalidated due to repo_commit_sha mismatch.");
+            }
             throw new KeyNotFoundException($"Unknown LoRA adapter '{selectedName}'.");
+        }
 
-        return (selectedName, entry);
+        _loraBank.TryActivate(selectedName.AsSpan(), out _);
+        string srcPath = _loraSourcePaths.GetValueOrDefault(selectedName, string.Empty);
+        return (selectedName, new LoadedLoraEntry(weights!, instanceId, srcPath));
     }
 
     private static ulong ComputeAdapterSeedHash(ulong instanceId, string adapterName)
