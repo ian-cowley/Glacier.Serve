@@ -12,7 +12,7 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Serve</PackageId>
-    <Version>1.19.4</Version>
+    <Version>1.19.5</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Ultra-low-latency, Native AOT web and ML/LLM inference microservices engine for .NET 10. Features PagedAttention, Continuous Iteration Batching, DynamicMicroBatcher (fixed + ragged), ModelRegistry (hot-swap, warmup, canary/shadow), TF Serving v1 &amp; KServe v2 REST/Binary/gRPC, SIMD HTTP delimiter scanning, zero-allocation Radix Tree routing, and Arrow/Polaris/Tensor streaming.</Description>
@@ -22,7 +22,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>http;web;api;vllm;ollama;kserve;tf-serving;grpc;micro-batching;model-registry;canary;paged-attention;continuous-batching;llm;inference;simd;radix-tree;arrow-ipc;storage;net10;aot;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>v1.19.4: Aligned Glacier.Inference 1.19.7 (SM80+ TC &amp; RDNA3.5 WMMA FA2, HIP coalesced Q4_K GEMM, fused Q8_1 DiT activations, Metal 4 MPP matmul2d Neural Accelerators) and Glacier.Media 1.13.0 (Beast RTX 3060 512x320 25.96 s / HD 1024x640 28.58 s, Apple M6 cold T2V 35.76 s / warm I2V 41.04 s).
+    <PackageReleaseNotes>v1.19.5: Aligned Glacier.Media 1.14.0 (2027 Track B2: zero-wired-leak M6 ImgEncMs host-RAM Q8_0 cache [11.80 s -&gt; 0.311 s standalone, 38.0x], runtime .safetensors LoRA hot-swap across CPU/CUDA/HIP/Metal 4, multi-chunk long-clip generation + raised-cosine stereo audio crossfade, and P0 half-GEMM/cross-attention overflow fixes).
+v1.19.4: Aligned Glacier.Inference 1.19.7 (SM80+ TC &amp; RDNA3.5 WMMA FA2, HIP coalesced Q4_K GEMM, fused Q8_1 DiT activations, Metal 4 MPP matmul2d Neural Accelerators) and Glacier.Media 1.13.0 (Beast RTX 3060 512x320 25.96 s / HD 1024x640 28.58 s, Apple M6 cold T2V 35.76 s / warm I2V 41.04 s).
 v1.19.3: Aligned Glacier.Media 1.12.0 (native HD 1024x640 LTX-2 via real-weight 2x spatial latent upscaler + overlapping temporal VAE tiling 58.37 dB PSNR, Dual-Stream FBCache opt-in for &gt;=16-step, opt-in in-VRAM SageAttention2++, and Apple M6 Metal 4 real-weight 19B T2V 99.99 s / I2V 87.39 s with fast-math tanh clamp fix).
 v1.19.2: Aligned Glacier.Inference 1.19.6 (Tensor Core/WMMA Implicit-GEMM Conv3D, fused NHWC Video VAE kernels, 5-arch HIP COV5, Metal 4 NoCopy UMA APIs &amp; vectorized Q4_K LinearGemm) and Glacier.Media 1.11.0 (3.64x LTX-2 E2E speedup: Beast RTX 3060 T2V 141.6s -&gt; 38.91s, I2V 141.7s -&gt; 41.01s; hybrid DiT VRAM residency, GPU Connectors/Audio, Implicit-GEMM VAE, Metal 4 NoCopy + FA2).
 v1.19.1: Aligned Glacier.Inference 1.19.5 (fused rmsnorm_rope_split_headband_f32, vectorized AdaLN/residual-gated, Wave32/Wave64 VAE + Gemma 3 kernels, Metal 4 async batch + FP16 simdgroup_matrix GEMM) and Glacier.Media 1.10.0 (LTX-2 2-slot CUDA Graphs, pre-quantized Q8_1 text/QKV reuse, triple-overlap DMA, 100% GPU-resident VAE/Gemma 3 outlier-safe pipeline, Metal 4 FP16 FlashAttention).
