@@ -2,6 +2,11 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.19.6 (2027-01-02)
+
+- Added optional AOT-serialized video DTO fields `preset`, `shift`, `motion_frames`, and `light_vae_path` on `OpenAiVideoGenerationRequest` in `ServeJsonContext.cs` (`PR #106`). `preset` documents the verified `fast` (`steps=4, shift=5.0, motion=5`) and `hero` (`steps=5, shift=7.0, motion=5`) InfiniteTalk/Wan presets; `light_vae_path` forwards an optional `WanLightVaeDecoder` `.safetensors` path.
+- **Verification:** `Glacier.Serve.Tests` (`OpenAiMedia|MediaService|Video`, Release): `11/11` passed (`0` warnings); `security_check.py`: `131` files / `0` secrets.
+
 ## v1.19.5 (2027-01-01)
 
 - Aligned `Glacier.Media 1.14.0` (`PR #102`): zero-wired-leak M6 `ImgEncMs` cache (`11.80 s -> 0.311 s`, `38.0x`), runtime `.safetensors` LoRA hot-swap across CPU/CUDA/HIP/Metal 4, multi-chunk long-clip generation + raised-cosine stereo crossfade, and P0 half-GEMM/cross-attention overflow fixes.

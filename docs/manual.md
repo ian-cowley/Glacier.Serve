@@ -184,7 +184,7 @@ await app.StartAsync();
 | `POST /v1/audio/speech` | JSON `model`, `input`, `voice`, `speed`, `pitch_scale`, `energy_scale`, `response_format` | `wav` (`audio/wav`, 16-bit PCM) or `pcm` (raw 16-bit signed LE) |
 | `POST /v1/audio/transcriptions` | `multipart/form-data` (`file`, `language`, `response_format`) or raw `audio/wav` / `audio/pcm` body | `json`, `verbose_json`, `text`, `srt`, `vtt` |
 | `POST /v1/images/generations` | JSON `prompt`, `negative_prompt`, `size`, `n` (`1..4`), `steps`, `cfg_scale`, `solver`, `guidance_mode`, `response_format` | `b64_json` (OpenAI JSON), raw `png` (`image/png`), or lossless `qoi` (`image/qoi`) |
-| `POST /v1/videos/generations` | JSON `prompt`, `width`, `height`, `num_frames`, `fps`, `steps`, `cfg_scale`, `solver`, `guidance_mode`, `format`, optional `first_frame_b64`/`last_frame_b64` | `gif`, `apng`, `avi` (MJPEG), `y4m` as JSON `b64_json` or `response_format: "binary"` |
+| `POST /v1/videos/generations` | JSON `prompt`, `width`, `height`, `num_frames`, `fps`, `steps`, `cfg_scale`, `solver`, `guidance_mode`, `format`, optional `first_frame_b64`/`last_frame_b64`, `preset` (`fast` = `steps 4 / shift 5.0 / motion 5`, `hero` = `steps 5 / shift 7.0 / motion 5`), `shift`, `motion_frames`, `light_vae_path` | `gif`, `apng`, `avi` (MJPEG), `y4m` as JSON `b64_json` or `response_format: "binary"` |
 | `POST /v1/embeddings` | String, `data:image/*;base64,...` / `data:audio/*;base64,...` URI, typed object, or mixed array + optional Matryoshka `dimensions` (`768\|512\|256\|128`) | OpenAI `list` JSON with L2-normalized vectors and per-item `modality` |
 | `GET /v1/media/capabilities` | None | JSON topology (`DualGpuDisaggregated`, `SingleGpuWddmManaged`, `CpuOnly`), GPU VRAM headroom, and loaded engine inventory |
 
