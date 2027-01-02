@@ -2,6 +2,42 @@
 
 All notable changes to `Glacier.Serve` appear below.
 
+## v1.19.5 (2027-01-01)
+
+- Aligned `Glacier.Media 1.14.0` (`PR #102`): zero-wired-leak M6 `ImgEncMs` cache (`11.80 s -> 0.311 s`, `38.0x`), runtime `.safetensors` LoRA hot-swap across CPU/CUDA/HIP/Metal 4, multi-chunk long-clip generation + raised-cosine stereo crossfade, and P0 half-GEMM/cross-attention overflow fixes.
+
+## v1.19.4 (2026-12-31)
+
+- Aligned `Glacier.Inference 1.19.7` and `Glacier.Media 1.13.0` (`PR #100`): SM80+ TC & RDNA3.5 WMMA FA2, HIP coalesced `Q4_K`, fused `Q8_1` DiT activations, Metal 4 MPP `matmul2d` (Beast RTX 3060 `25.96 s` / HD `28.58 s`; Apple M6 cold T2V `35.76 s` / warm I2V `41.04 s`).
+
+## v1.19.3 (2026-12-30)
+
+- Aligned `Glacier.Media 1.12.0` (`PR #98`): native HD `1024x640` LTX-2 (`2x` spatial latent upscaler + temporal VAE tiling `58.37 dB` PSNR), opt-in Dual-Stream FBCache & SageAttention2++, Apple M6 real-weight 19B T2V `99.99 s` / I2V `87.39 s`.
+
+## v1.19.2 (2026-12-30)
+
+- Aligned `Glacier.Inference 1.19.6` and `Glacier.Media 1.11.0` (`PR #96`): Tensor Core/WMMA Implicit-GEMM Conv3D, 5-arch HIP COV5, Metal 4 NoCopy UMA, and `3.64x` LTX-2 E2E speedup (`141.6 -> 38.91 s` on RTX 3060).
+
+## v1.19.1 (2026-12-30)
+
+- Aligned `Glacier.Inference 1.19.5` and `Glacier.Media 1.10.0` (`PR #94`): fused `rmsnorm_rope_split_headband_f32`, 2-slot CUDA Graphs, triple-overlap DMA, 100% GPU-resident VAE/Gemma 3, and Metal 4 async batch + FP16 `simdgroup_matrix` GEMM.
+
+## v1.19.0 (2026-12-30)
+
+- Wired LTX-2 Image-to-Video (`first_frame_b64`) and First/Last-Frame (`last_frame_b64` + `strength`) conditioning into `/v1/videos/generations`; aligned `Glacier.Inference 1.19.4` and `Glacier.Media 1.9.0` (`PR #92`).
+
+## v1.18.0 (2026-12-30)
+
+- Aligned `Glacier.Inference 1.19.3` (tiled FlashAttention kernels) and `Glacier.Media 1.8.0` (zero-Python real-weight LTX-2 `Q4_K` DiT, `Q8_0` VAE, `.gemma3q4k` cache) (`PR #90`).
+
+## v1.17.0 (2026-12-30)
+
+- Wired native `.NET 10` LTX-2 joint audio+video pipeline (`Ltx2GenerationPipeline`) and pure-C# MP4/WAV output into `/v1/videos/generations` and `/v1/media/capabilities`; aligned `Glacier.Media 1.5.0` (`PR #88`).
+
+## v1.16.0 (2026-12-30)
+
+- **Pillar 25 + Pillar 26 Serving (`PR #84`, `PR #86`):** Wired strict zero-overhead speculative-safe grammar decoding (`response_format` `json_schema` strict, strict tools, forced `tool_choice`, FlashCUA RIL CFG, `ToolCallContractValidator`) and hot-swappable LRU `LoraAdapterBank` per-request `adapter_id` routing with `(base_model_sha, repo_commit_sha)` binding; aligned `Glacier.Inference 1.19.0`.
+
 ## v1.15.3 (2026-12-28)
 
 - **Cross-PC Async `Saguaro`/`DISCO`/`JuDi` & `TQ3` KV Disaggregation Serving Wiring (`ClusterModelRouter`, `DistributedSpeculativeServingCoordinator`, `/api/router/status`, `/api/router/explain`):** Wired `Glacier.Cluster 1.6.0` (`SaguaroFanoutCoordinator`, `DiscoSpecFrame`, `JuDiDivergenceGate`, `Tq3KvDisaggregationTransport`, `Tq3DisaggregationRouterPolicy`) directly into `Glacier.Serve`'s multi-node serving pipeline with `SaguaroServingCoordinator`, `SaguaroDiscoTargetServer`, `Tq3DisaggregationCoordinator`, and `Tq3KvPeerReceiverServer`; added break-even `TQ3` prefill routing, live `TCP_NODELAY` `128 B` DISCO speculative loops (`0 B` steady hot-loop GC alloc, `0` non-exact tokens inside `<tool_call>`/JSON/code fences), and full AOT-serializable telemetry on `GET /api/router/status` and `POST /api/router/explain`.
