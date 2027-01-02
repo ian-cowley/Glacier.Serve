@@ -497,6 +497,11 @@ public sealed class OpenAiVideoGenerationRequest
     [JsonPropertyName("strength")] public float? Strength { get; set; }
     [JsonPropertyName("duration_sec")] public float? DurationSec { get; set; }
     [JsonPropertyName("upscale")] public bool? Upscale { get; set; }
+    /// <summary>Optional named preset (<c>fast</c> = steps 4 / shift 5.0 / motion 5; <c>hero</c> = steps 5 / shift 7.0 / motion 5).</summary>
+    [JsonPropertyName("preset")] public string? Preset { get; set; }
+    [JsonPropertyName("shift")] public float? Shift { get; set; }
+    [JsonPropertyName("motion_frames")] public int? MotionFrames { get; set; }
+    [JsonPropertyName("light_vae_path")] public string? LightVaePath { get; set; }
     [JsonPropertyName("response_format")] public string? ResponseFormat { get; set; }
 }
 
